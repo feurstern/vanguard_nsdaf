@@ -1,0 +1,30 @@
+[package]
+name = "vanguard"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Edge-level DDoS mitigation for Linux, in Rust on XDP - NSDAP"
+
+# The library exists so the integration tests can reach the embedded bytecode
+# and the policy helpers. The binary is a thin shell over it.
+[lib]
+name = "vanguard"
+path = "src/lib.rs"
+
+[[bin]]
+name = "vanguard-firewall"
+path = "src/main.rs"
+
+[dependencies]
+vanguard-common = { workspace = true, features = ["user"] }
+figlet-rs = "1.0.0"
+aya = { workspace = true }
+anyhow = { workspace = true }
+clap = { workspace = true }
+libc = { workspace = true }
+serde = { workspace = true }
+signal-hook = { workspace = true }
+toml = { workspace = true }
+
+[build-dependencies]
+aya-build = { workspace = true }

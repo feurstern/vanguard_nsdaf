@@ -1,0 +1,21 @@
+[package]
+name = "vanguard-ebpf"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Vanguard XDP data plane (compiled to eBPF bytecode)"
+
+[dependencies]
+aya-ebpf = { workspace = true }
+vanguard-common = { workspace = true }
+
+# Bin only. This crate has no host-buildable target on purpose: the only way to
+# compile it is `--target bpfel-unknown-none`, which `vanguard/build.rs` does
+# via `aya-build`. `cargo build`/`cargo test` at the workspace root skip it
+# because it is not in `default-members`.
+[[bin]]
+name = "vanguard-xdp"
+path = "src/main.rs"
+test = false
+doctest = false
+bench = false

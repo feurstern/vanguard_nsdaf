@@ -1,0 +1,196 @@
+# Vanguard policy.
+#
+# Everything here can also be changed on a running firewall without a reload:
+# `vanguard-firewall set per-ip-pps 30000`, `vanguard-firewall block 1.2.3.4`.
+# This file is what gets applied at startup.
+#
+# Unknown keys are a hard error rather than a warning. A misspelled
+# `per_ip_ppps` would otherwise leave you believing a limit is in force.
+
+[general]
+# The interface to protect. Overridden by --iface.
+interface = "eth0"
+
+# XDP attachment mode:
+#   driver  native XDP, inside the NIC driver's receive path. This is where the
+#           performance comes from -- the packet is discarded before the kernel
+#           allocates an sk_buff for it.
+#   skb     generic XDP, after allocation. Works on veth and on virtio setups
+#           with no native support. Most of the saving is gone, but the policy
+#           behaves identically -- which makes it the right choice for testing.
+#   auto    let the kernel pick.
+#   hw      offload to the NIC. Very few cards support it.
+mode = "driver"
+
+# Classify and count exactly as in enforcing mode, but never actually drop.
+#
+# This is how a new policy should be rolled onto production traffic: run for a
+# day, watch the "would drop" column, and only then arm it. Turning this on
+# costs nothing and answers the only question that matters before enforcing --
+# "how much legitimate traffic would this have killed?"
+monitor_only = true
+
+# Where the BPF maps are pinned. Pinning is what makes rule changes take effect
+# on the next packet with no daemon in the path, and it is why the blocklist
+# survives a restart of this process.
+pin_dir = "/sys/fs/bpf/vanguard"
+
+# Seconds between stats lines when running in the foreground. 0 = silent until
+# exit (what you want under systemd).
+stats_interval = 2
+
+
+[limits]
+# Every limit is zero-means-disabled. A fresh install enforces no rate limits at
+# all, because the right numbers depend entirely on what your traffic looks
+# like. Get them from `monitor_only = true` plus a day of real data, not from a
+# blog post.
+#
+# Bursts must be at least the sustained rate, or the bucket could never absorb
+# one second of traffic. Vanguard refuses to start otherwise.
+
+# Per-source packets per second. A busy web server behind this might legitimately
+# send tens of thousands; a residential customer, hundreds.
+per_ip_pps = 20000
+per_ip_burst = 40000
+
+# Connection requests per second, per source. Charged only to bare SYNs --
+# SYN+ACK is the second packet of a handshake *you* initiated and is never
+# counted here. This is the SYN-flood control, and it can be far tighter than
+# the general limit because opening 2000 connections a second is not something
+# a legitimate client does.
+syn_pps = 2000
+syn_burst = 4000
+
+# ICMP per second, per source. Ping is useful and should not be blocked
+# outright, but nothing legitimate needs more than a trickle.
+icmp_pps = 100
+icmp_burst = 200
+
+# The interface-wide backstop, as an aggregate across all CPUs. Vanguard divides
+# this by the CPU count before writing it to the map, because the bucket lives
+# in a per-CPU array.
+#
+# This is the limit that actually contains a volumetric flood. When every packet
+# comes from a different forged source -- which is what a real attack looks like
+# -- per-source state buys nothing, because no source ever repeats. Set this
+# somewhere above your real peak and below what your uplink can deliver.
+global_pps = 4000000
+global_burst = 8000000
+
+
+[policy]
+# Drop IP fragments. Off by default: fragmentation is legitimate, and turning
+# this on will break some real traffic. Worth arming during a fragmentation
+# attack and turning off again afterwards.
+drop_fragments = false
+
+# Drop TCP flag combinations no conforming stack emits: NULL scans, XMAS scans,
+# SYN+FIN, SYN+RST, FIN+RST. Free, and there is no legitimate traffic to lose.
+drop_bad_tcp_flags = true
+
+# Drop packets whose *source* address cannot legitimately appear on the wire:
+# 0.0.0.0/8, 127.0.0.0/8, multicast, and the reserved 240.0.0.0/4. RFC1918
+# space is deliberately NOT included -- on a colocation network that traffic is
+# routine.
+drop_bogon_sources = true
+
+# Drop packets whose header fields contradict each other, e.g. an IHL below the
+# 20-byte minimum, or a total length shorter than the header it claims. These
+# are how payload gets smuggled past a parser that trusts them.
+drop_malformed = true
+
+# Prefix that per-source rate-limit state is aggregated to.
+#
+# 32 tracks individual addresses. 24 makes every address in a /24 share one
+# budget, which is the answer to a botnet spraying from many hosts inside one
+# netblock -- at the cost of one abusive customer being able to spend their
+# neighbours' allowance. Start at 32.
+aggregate_prefix_v4 = 32
+aggregate_prefix_v6 = 128
+
+# Emit one drop event to user space per 2^n drops. 0 reports every drop.
+#
+# The event ring is the only part of the data plane whose cost scales with the
+# attack rather than with your traffic, so under a heavy flood this is the knob
+# that keeps logging from becoming the bottleneck. 10 (one in 1024) is a
+# reasonable setting for a machine under sustained attack.
+event_sample_shift = 0
+
+# Sources exempted from every check, including the rate limiters.
+#
+# Put your management network, monitoring, and backups here before you arm
+# anything. During an attack this is what keeps you able to log in and see what
+# is happening.
+allowlist = [
+  # "10.0.0.0/8",
+  # "192.168.0.0/16",
+]
+
+# Permanently blocked prefixes. Temporary blocks belong on the command line:
+# `vanguard-firewall block 203.0.113.7 --ttl 30m`, whose expiry is enforced in
+# the data plane and needs nothing running in user space.
+blocklist = [
+  # "203.0.113.0/24",
+]
+
+
+# ---------------------------------------------------------------------------
+# Port rules, applied before the rate limiters.
+#
+# action = "drop"  refuses the port outright.
+# action = "pass"  exempts it from the per-source limiters. The interface-wide
+#                  budget still applies, so this cannot become an unbounded
+#                  hole. Use it for a port you know bursts legitimately.
+#
+# Only the destination port is matched. A flood's source port is whatever the
+# attacker felt like; the destination port is the service being attacked.
+#
+# The list below is the set of UDP reflectors used in essentially every
+# amplification attack. If you do not run these services -- and a hosting
+# provider generally does not, on its own infrastructure -- shutting them at the
+# edge removes you as a reflector and as a target in one move. Uncomment what
+# applies to you.
+# ---------------------------------------------------------------------------
+
+# [[port_rules]]
+# proto = "udp"
+# port = 11211
+# action = "drop"
+# note = "memcached -- amplification factor up to ~50,000x"
+
+# [[port_rules]]
+# proto = "udp"
+# port = 1900
+# action = "drop"
+# note = "SSDP/UPnP -- ~30x, and every consumer router runs one"
+
+# [[port_rules]]
+# proto = "udp"
+# port = 389
+# action = "drop"
+# note = "CLDAP -- ~60x"
+
+# [[port_rules]]
+# proto = "udp"
+# port = 19
+# action = "drop"
+# note = "chargen -- no legitimate modern use whatsoever"
+
+# [[port_rules]]
+# proto = "udp"
+# port = 17
+# action = "drop"
+# note = "QOTD"
+
+# [[port_rules]]
+# proto = "udp"
+# port = 111
+# action = "drop"
+# note = "portmap/rpcbind -- should never face the internet"
+
+# [[port_rules]]
+# proto = "udp"
+# port = 1194
+# action = "pass"
+# note = "OpenVPN -- bursts legitimately, exempt from per-source limits"

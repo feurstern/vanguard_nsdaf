@@ -1,0 +1,18 @@
+[package]
+name = "vanguard-common"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Types shared between the Vanguard XDP data plane and its user-space control plane"
+
+[dependencies]
+# Only pulled in for the control plane, to mark the shared structs as
+# `aya::Pod` so they can cross the map boundary.
+aya = { workspace = true, optional = true }
+
+[features]
+default = []
+user = ["dep:aya"]
+
+[lib]
+path = "src/lib.rs"
