@@ -1,6 +1,7 @@
 //! `vanguard-firewall` -- the command line.
 use figlet_rs::FIGlet;
 use std::{
+    io::IsTerminal as _,
     os::fd::AsFd as _,
     path::{Path, PathBuf},
     sync::{
@@ -15,7 +16,7 @@ use aya::maps::lpm_trie::Key;
 use clap::{Args, Parser, Subcommand};
 use vanguard::{
     clock::{format_duration_ns, monotonic_ns, parse_duration},
-    config::{DEFAULT_PIN_DIR, FileConfig, parse_setting},
+    config::{DEFAULT_PIN_DIR, FileConfig, parse_setting, resolve_pin_dir},
     events::{drain, event_header, format_event, wait_readable},
     loader::{
         apply_policy, attach, load, mode_name, nr_cpus, parse_mode, remove_pins, update_config,
@@ -38,8 +39,13 @@ use vanguard_common::{BlockEntry, PORT_ACTION_DROP, PORT_ACTION_PASS, PortKey};
 )]
 struct Cli {
     /// Directory of pinned maps.
-    #[arg(long, global = true, default_value = DEFAULT_PIN_DIR)]
-    pin_dir: PathBuf,
+    ///
+    /// `run` falls back to `general.pin_dir` from its config file; everything
+    /// else falls back to the built-in default. Deliberately not a
+    /// `default_value`: that would make "not given" indistinguishable from
+    /// "given the default", and the config file could never be consulted.
+    #[arg(long, global = true)]
+    pin_dir: Option<PathBuf>,
 
     #[command(subcommand)]
     command: Command,
@@ -198,38 +204,63 @@ struct RunArgs {
 }
 
 fn main() -> anyhow::Result<()> {
-    let standard_font = FIGlet::standard().unwrap();
-    let result = standard_font.convert("Vanguard NSDAP").unwrap();
-    println!("{}", result);
     let cli = Cli::parse();
 
+    // The banner is decorative, so it is fenced in on three sides: only for
+    // `run`, only to a terminal, and only after parsing. Printing it earlier put
+    // it ahead of `--version` and in front of `stats` output that another
+    // program might be parsing, and repeated it in the journal on every restart.
+    if matches!(cli.command, Command::Run(_)) && std::io::stdout().is_terminal() {
+        print_banner();
+    }
+
+    // Only `run` has a config file to consult, so it resolves its own pin
+    // directory; everything else takes the flag or the built-in default.
+    let pin_dir = cli
+        .pin_dir
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_PIN_DIR));
+
     match cli.command {
-        Command::Run(args) => cmd_run(&cli.pin_dir, args),
-        Command::Block { targets, ttl } => cmd_block(&cli.pin_dir, &targets, ttl.as_deref()),
-        Command::Unblock { targets } => cmd_unblock(&cli.pin_dir, &targets),
-        Command::Allow { targets } => cmd_allow(&cli.pin_dir, &targets),
-        Command::Unallow { targets } => cmd_unallow(&cli.pin_dir, &targets),
-        Command::List { what } => cmd_list(&cli.pin_dir, what),
+        Command::Run(args) => cmd_run(cli.pin_dir.as_deref(), args),
+        Command::Block { targets, ttl } => cmd_block(&pin_dir, &targets, ttl.as_deref()),
+        Command::Unblock { targets } => cmd_unblock(&pin_dir, &targets),
+        Command::Allow { targets } => cmd_allow(&pin_dir, &targets),
+        Command::Unallow { targets } => cmd_unallow(&pin_dir, &targets),
+        Command::List { what } => cmd_list(&pin_dir, what),
         Command::Port {
             proto,
             port,
             action,
-        } => cmd_port(&cli.pin_dir, &proto, port, action),
-        Command::Unport { proto, port } => cmd_unport(&cli.pin_dir, &proto, port),
-        Command::Stats { watch, interval } => cmd_stats(&cli.pin_dir, watch, interval),
-        Command::Events { count } => cmd_events(&cli.pin_dir, count),
-        Command::Status => cmd_status(&cli.pin_dir),
-        Command::Set { key, value } => cmd_set(&cli.pin_dir, &key, &value),
-        Command::Disable => cmd_toggle(&cli.pin_dir, false),
-        Command::Enable => cmd_toggle(&cli.pin_dir, true),
-        Command::Monitor { state } => cmd_monitor(&cli.pin_dir, state == "on"),
-        Command::Unload { confirm } => cmd_unload(&cli.pin_dir, confirm),
+        } => cmd_port(&pin_dir, &proto, port, action),
+        Command::Unport { proto, port } => cmd_unport(&pin_dir, &proto, port),
+        Command::Stats { watch, interval } => cmd_stats(&pin_dir, watch, interval),
+        Command::Events { count } => cmd_events(&pin_dir, count),
+        Command::Status => cmd_status(&pin_dir),
+        Command::Set { key, value } => cmd_set(&pin_dir, &key, &value),
+        Command::Disable => cmd_toggle(&pin_dir, false),
+        Command::Enable => cmd_toggle(&pin_dir, true),
+        Command::Monitor { state } => cmd_monitor(&pin_dir, state == "on"),
+        Command::Unload { confirm } => cmd_unload(&pin_dir, confirm),
+    }
+}
+
+/// Prints the startup banner, or nothing at all.
+///
+/// Every failure here is swallowed: a font that will not render is not a reason
+/// to refuse to start a firewall, which is what the two `unwrap`s this replaces
+/// would have done.
+fn print_banner() {
+    if let Ok(font) = FIGlet::standard()
+        && let Some(art) = font.convert("Vanguard NSDAP")
+    {
+        println!("{art}");
     }
 }
 
 // ------------------------------------------------------------------------ run
 
-fn cmd_run(pin_dir: &Path, args: RunArgs) -> anyhow::Result<()> {
+fn cmd_run(pin_dir_flag: Option<&Path>, args: RunArgs) -> anyhow::Result<()> {
     let mut file_config = match &args.config {
         Some(path) => FileConfig::load(path)?,
         None => FileConfig::default(),
@@ -250,6 +281,9 @@ fn cmd_run(pin_dir: &Path, args: RunArgs) -> anyhow::Result<()> {
         file_config.general.stats_interval = interval;
     }
 
+    // Same precedence as every other setting here: the flag wins over the file.
+    let pin_dir = resolve_pin_dir(pin_dir_flag, &file_config.general.pin_dir);
+
     let interface =
         file_config.general.interface.clone().context(
             "no interface given: pass --iface or set general.interface in the config file",
@@ -261,10 +295,10 @@ fn cmd_run(pin_dir: &Path, args: RunArgs) -> anyhow::Result<()> {
     let resolved = file_config.resolve()?;
 
     // Everything above this point can fail without having touched the kernel.
-    let mut ebpf = load(pin_dir)?;
+    let mut ebpf = load(&pin_dir)?;
     attach(&mut ebpf, &interface, mode)?;
 
-    let pinned = PinnedMaps::open(pin_dir)?;
+    let pinned = PinnedMaps::open(&pin_dir)?;
     apply_policy(&pinned, &resolved)?;
 
     println!(

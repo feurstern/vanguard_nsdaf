@@ -1,0 +1,164 @@
+# Vanguard, one instance per interface:  systemctl enable --now vanguard@eth0
+#
+# Each instance gets its own config (/etc/vanguard/%I.toml) and its own pin
+# directory (/sys/fs/bpf/vanguard-%I). They must not share a pin directory: the
+# maps *are* the shared state, so two instances in one directory would share a
+# blocklist, a config and a set of counters between two different interfaces.
+#
+# %i vs %I is load-bearing here and not interchangeable. %i is the instance
+# name exactly as typed, which is the systemd-escaped form; %I is its unescaped
+# value. Device unit names are escaped, so the BindsTo= below needs %i, while
+# the real interface name, the config path and the pin directory all need %I.
+# Enable with `systemctl enable --now vanguard@$(systemd-escape eth0)` and both
+# forms are correct for any interface name, dashes included. For names without
+# dashes the escape is the identity, so this costs nothing.
+
+[Unit]
+Description=Vanguard XDP DDoS mitigation on %I
+Documentation=file:/usr/local/share/doc/vanguard/README.md
+
+# The program cannot attach to an interface that does not exist, and that
+# failure is permanent rather than transient -- aya resolves the name with
+# if_nametoindex and bails. Binding to the device unit turns it into a
+# dependency failure instead of a restart loop rediscovering it every 5s.
+# BindsTo also stops this instance if the NIC is removed.
+#
+# %i, not %I: device unit names carry the escaped form, so `br-lan` must
+# resolve to sys-subsystem-net-devices-br\x2dlan.device. Dots are not escaped,
+# so VLANs like eth0.100 work either way.
+BindsTo=sys-subsystem-net-devices-%i.device
+After=sys-subsystem-net-devices-%i.device
+
+# Maps are pinned into bpffs. Pinning into a plain directory on / creates files
+# that can never be reopened as maps; the loader checks /proc/mounts and
+# refuses, but ordering is cheaper than an error.
+RequiresMountsFor=/sys/fs/bpf
+
+# A wrong interface name, a stale XDP attachment and a policy file that does
+# not parse are all permanent failures. Three attempts a minute, then stay
+# failed and let a human look at it.
+StartLimitIntervalSec=60
+StartLimitBurst=3
+
+[Service]
+Type=exec
+
+# If a previous instance was SIGKILLed, its XDP program is still attached and
+# this start would fail with EBUSY -- the loader does not pass
+# XDP_FLAGS_REPLACE. The helper detaches ONLY a program named `vanguard`, so an
+# unrelated XDP program (Cilium, Calico, a vendor agent) is left alone.
+# `-` so that a host without bpftool can still start.
+ExecStartPre=-/usr/local/libexec/vanguard-reclaim %I
+
+# --iface is passed explicitly rather than left to `general.interface` in the
+# file, so the instance name is what decides which NIC this protects. Without
+# it, copying eth0.toml to eth1.toml and forgetting to edit one line would
+# silently point the eth1 instance at eth0.
+ExecStart=/usr/local/bin/vanguard-firewall \
+    --pin-dir /sys/fs/bpf/vanguard-%I \
+    run --iface %I --config /etc/vanguard/%I.toml
+
+# Runs after *every* stop, including one that ended in SIGKILL. After a clean
+# stop the program has already detached and this is a no-op.
+ExecStopPost=-/usr/local/libexec/vanguard-reclaim %I
+
+# --- shutdown --------------------------------------------------------------
+# Detach happens only by dropping the Ebpf handle at clean exit. SIGTERM is
+# polled as a flag on a ~200ms timeout, after which a final snapshot is read
+# and the process returns. 15s is ~70x the worst case, and it is the whole
+# difference between a clean detach and a SIGKILL that strands the XDP program
+# on the interface.
+KillSignal=SIGTERM
+KillMode=mixed
+TimeoutStopSec=15
+SendSIGKILL=yes
+
+Restart=on-failure
+RestartSec=5
+
+# --- privilege -------------------------------------------------------------
+# Root. /sys/fs/bpf is 0700 root:root, so a non-root user -- even with ambient
+# CAP_BPF -- cannot create the pin directory.
+User=root
+Group=root
+# A no-op for uid 0. Here to document what is actually required, and so the
+# unit stays correct if User= is ever changed.
+AmbientCapabilities=CAP_BPF CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_BPF CAP_NET_ADMIN
+NoNewPrivileges=yes
+
+# There is no setrlimit call anywhere in the tree, so CAP_SYS_RESOURCE would
+# buy nothing; on pre-5.11 kernels the limit has to come from here.
+LimitMEMLOCK=infinity
+
+# --- memory ----------------------------------------------------------------
+# The two LRU_HASH rate maps are pre-allocated: ~50MB, plus a 1MiB event ring.
+# On 5.11+ that is charged to this unit's cgroup, so a tight MemoryMax makes
+# the *load* fail rather than throttling anything. 512M is ~10x the known need.
+#
+# Subtlety: map memory is charged to the cgroup that CREATES the map. A restart
+# reuses the pinned maps, so the ~50MB stays charged to the original, now-dead
+# cgroup. MemoryMax therefore only really bites on the first start after an
+# `unload` -- do not be misled by a second start succeeding where the first failed.
+MemoryAccounting=yes
+MemoryMax=512M
+
+# --- logging ---------------------------------------------------------------
+# Keep stats_interval = 0 in the config file, or this writes a block to the
+# journal every N seconds forever.
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=vanguard@%I
+
+# --- hardening -------------------------------------------------------------
+UMask=0077
+ProtectSystem=strict
+ReadWritePaths=/sys/fs/bpf
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+
+# Hiding other processes is fine. ProcSubset=pid is NOT -- it would hide
+# /proc/mounts, which ensure_bpffs() reads on every start. Do not add it.
+ProtectProc=invisible
+
+# Netlink is how the XDP program is attached. AF_UNIX is libc plumbing. No
+# AF_INET: this process never opens an IP socket.
+RestrictAddressFamilies=AF_NETLINK AF_UNIX
+
+# @system-service deliberately excludes bpf() -- it lives in @privileged -- so
+# the program would die on its first real syscall without naming it here.
+SystemCallFilter=@system-service bpf
+SystemCallErrorNumber=EPERM
+
+# Left off deliberately, pending verification on the target (see
+# deploy/README.md, "Hardening we have not turned on yet"):
+#
+# ProtectKernelTunables=yes remounts /sys read-only, which collides with map
+# pinning. ReadWritePaths=/sys/fs/bpf above is believed to re-open the subtree,
+# but that interaction must be confirmed with a cold start before trusting it.
+#ProtectKernelTunables=yes
+#
+# Expected fine for a Rust binary with no JIT, but it is the kind of option
+# that fails at load time on an unusual libc. Enable after one clean start.
+#MemoryDenyWriteExecute=yes
+
+# NEVER set these:
+#   PrivateNetwork=yes -- the process would get an empty netns and could not
+#                         see %I at all.
+#   PrivateUsers=yes   -- CAP_BPF in a non-initial user namespace does not
+#                         authorise BPF_PROG_LOAD for XDP.
+#   DynamicUser=yes    -- implies PrivateUsers and a non-root uid.
+
+[Install]
+WantedBy=multi-user.target

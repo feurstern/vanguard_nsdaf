@@ -1,0 +1,57 @@
+#!/bin/sh
+#
+# vanguard-reclaim IFACE
+#
+# Detaches a *stale Vanguard* XDP program from IFACE, and nothing else.
+#
+# Why this exists: the loader does not pass XDP_FLAGS_REPLACE, so an attachment
+# left behind by a SIGKILLed instance makes the next start fail with EBUSY.
+# Clearing it blindly with `ip link set dev IFACE xdp off` would also rip off
+# Cilium, Calico, an xdp-tools filter or a vendor DDoS agent -- on a production
+# edge, a plausible way to cause the outage this tool was installed to prevent.
+# So the attached program's name is checked first, and anything that is not
+# ours is left strictly alone.
+#
+# Exits 0 in every case. It is wired as `ExecStartPre=-` and `ExecStopPost=-`:
+# failing to reclaim must never be the reason a firewall will not start.
+set -eu
+
+iface=${1:?usage: vanguard-reclaim IFACE}
+
+# PROGRAM_NAME in vanguard/src/loader.rs. The kernel truncates BPF program
+# names to 15 characters; "vanguard" is 8, so this compares exactly.
+PROGRAM_NAME=vanguard
+
+log() { echo "vanguard-reclaim: $*" >&2; }
+
+[ -e "/sys/class/net/$iface" ] || exit 0
+
+# iproute2 rather than bpftool: `ip` is already a hard dependency of this
+# project, and one fewer package to install on an edge box is worth having.
+# `ip -d link show` prints the attachment as, e.g.:
+#     prog/xdp id 45 name vanguard tag 9a1c... jited
+# VERIFY ON TARGET: confirm this line's shape with something attached before
+# trusting the helper -- see deploy/README.md, drill 3.
+command -v ip >/dev/null 2>&1 || { log "iproute2 not found; doing nothing"; exit 0; }
+
+xdp_line=$(ip -d link show dev "$iface" 2>/dev/null | grep -o 'prog/xdp[^\\]*' | head -1) || true
+
+# No XDP program attached: the overwhelmingly common case, and a silent no-op.
+[ -n "${xdp_line:-}" ] || exit 0
+
+# `name <something>` is only present when the caller may query program info,
+# which under systemd it can. If the name is missing we must assume the program
+# is not ours, because detaching on a guess is the failure mode this guards.
+prog_name=$(echo "$xdp_line" | sed -n 's/.*[[:space:]]name[[:space:]]\{1,\}\([^[:space:]]\{1,\}\).*/\1/p')
+
+if [ "${prog_name:-}" = "$PROGRAM_NAME" ]; then
+    log "detaching stale $PROGRAM_NAME XDP program from $iface ($xdp_line)"
+    ip link set dev "$iface" xdp off || log "detach failed; the next start may fail with EBUSY"
+elif [ -z "${prog_name:-}" ]; then
+    log "$iface has an XDP program whose name could not be read; leaving it alone"
+    log "  if this is a stale vanguard, detach it by hand: ip link set dev $iface xdp off"
+else
+    log "$iface has XDP program '$prog_name', which is not $PROGRAM_NAME; leaving it alone"
+fi
+
+exit 0

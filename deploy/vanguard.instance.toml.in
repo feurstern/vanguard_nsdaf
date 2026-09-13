@@ -1,0 +1,97 @@
+# Vanguard policy for @IFACE@, managed by vanguard@@IFACE@.service.
+#
+# The unit passes --pin-dir /sys/fs/bpf/vanguard-@IFACE@ and --iface @IFACE@,
+# and command-line flags win over this file. EVERY CLI command against this
+# instance needs that same --pin-dir, before the subcommand:
+#
+#   vanguard-firewall --pin-dir /sys/fs/bpf/vanguard-@IFACE@ status
+#
+# See /etc/vanguard/vanguard.example.toml for the fully annotated original, and
+# /usr/local/share/doc/vanguard/README.md for the runbook.
+#
+# READ THIS BEFORE YOU TUNE ANYTHING LIVE:
+# a restart re-applies this file over the live maps -- `enabled` is forced back
+# on and every limit below is rewritten. So `set`, `monitor off` and `disable`
+# done on the command line are REVERTED by the next restart. Whatever you
+# settle on live must be written back here, or you will lose it.
+
+[general]
+interface = "@IFACE@"
+
+# driver = native XDP, in the NIC driver's receive path, which is where the
+# performance comes from. Use skb on veth or virtio without native support --
+# the policy behaves identically, only the throughput changes.
+mode = "driver"
+
+# Classify and count exactly as enforcing mode does, then pass the packet
+# anyway. Stats read as "would have dropped".
+#
+# Leave this true until you have a day of real traffic behind it. It answers
+# the only question worth answering before arming: how much legitimate traffic
+# would this policy have killed? Arm with `monitor off`, then set this false.
+monitor_only = true
+
+# 0 = silent until exit. Anything else writes a stats block to the journal
+# every N seconds, forever.
+stats_interval = 0
+
+[limits]
+# Every limit is zero-means-unlimited and starts that way deliberately. The
+# right thresholds depend entirely on your traffic, and a guessed limit that is
+# too low is indistinguishable from an outage.
+#
+# Get them from monitor mode, apply them live to watch the effect, then write
+# them back here. Bursts must be >= the sustained rate or startup rejects the
+# file. global_* are aggregates across all CPUs; the tool divides internally.
+per_ip_pps = 0
+per_ip_burst = 0
+syn_pps = 0
+syn_burst = 0
+icmp_pps = 0
+icmp_burst = 0
+global_pps = 0
+global_burst = 0
+
+[policy]
+# Fragmentation is legitimate traffic; turning this on will break some of it.
+# Worth arming during a fragmentation attack and turning off again after.
+drop_fragments = false
+
+# Flag combinations no conforming stack emits: NULL, XMAS, SYN+FIN, SYN+RST,
+# FIN+RST. Free, with no legitimate traffic to lose.
+drop_bad_tcp_flags = true
+
+# Source addresses that cannot legitimately appear on the wire. RFC1918 is
+# deliberately not included -- on a colocation network that traffic is routine.
+drop_bogon_sources = true
+
+# Headers that contradict each other. This is how payload gets smuggled past a
+# parser that trusts them.
+drop_malformed = true
+
+# Prefix that per-source rate-limit state is aggregated to. 32 tracks single
+# addresses; 24 makes a whole /24 share one budget, which answers a botnet
+# spraying from one netblock at the cost of one abuser spending their
+# neighbours' allowance. Start at 32.
+aggregate_prefix_v4 = 32
+aggregate_prefix_v6 = 128
+
+# One event per 2^n drops; 0 reports every drop. The event ring is the only
+# part of the data plane whose cost scales with the attack rather than with
+# your traffic, so raise this (10 = one in 1024) under sustained attack.
+event_sample_shift = 0
+
+# PUT YOUR MANAGEMENT NETWORK HERE BEFORE YOU ARM ANYTHING.
+#
+# These sources are exempt from every check, including the rate limiters.
+# During an attack this is what keeps you able to log in and see what is
+# happening. Monitoring and backup sources belong here too.
+allowlist = [
+  # "10.0.0.0/8",
+]
+
+# Permanently blocked prefixes. Temporary blocks belong on the command line:
+# `vanguard-firewall --pin-dir /sys/fs/bpf/vanguard-@IFACE@ block 203.0.113.7 --ttl 30m`
+# whose expiry is enforced in the data plane and needs nothing in user space.
+blocklist = [
+]

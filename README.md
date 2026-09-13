@@ -290,32 +290,36 @@ llvm-objdump -d --section=xdp "$OBJ" | grep -oE 'r10 - 0x[0-9a-f]+' | sort -u | 
 
 ## Running under systemd
 
-```ini
-# /etc/systemd/system/vanguard.service
-[Unit]
-Description=Vanguard XDP DDoS mitigation
-After=network-pre.target
-Wants=network-pre.target
+Production deployment — a per-interface template unit, a builder image, an
+installer and an operator runbook — lives in [`deploy/`](deploy/). Start with
+[`deploy/README.md`](deploy/README.md).
 
-[Service]
-Type=simple
-ExecStart=/usr/local/bin/vanguard-firewall run --config /etc/vanguard.toml
-Restart=on-failure
-RestartSec=1
-# The blocklist lives in pinned maps, so a restart does not lose it.
-AmbientCapabilities=CAP_BPF CAP_NET_ADMIN CAP_SYS_RESOURCE
-CapabilityBoundingSet=CAP_BPF CAP_NET_ADMIN CAP_SYS_RESOURCE
-# stats_interval = 0 in the config file keeps the journal quiet.
+The short version:
 
-[Install]
-WantedBy=multi-user.target
+```
+sudo deploy/install.sh --binary target/release/vanguard-firewall --iface eth0
+sudo systemctl enable --now vanguard@$(systemd-escape eth0)
 ```
 
-`bpffs` must be mounted before this starts. Add to `/etc/fstab`:
+Each instance gets its own config (`/etc/vanguard/eth0.toml`) and its own pin
+directory (`/sys/fs/bpf/vanguard-eth0`), so every CLI command against it needs
+the matching `--pin-dir`, before the subcommand:
+
+```
+vanguard-firewall --pin-dir /sys/fs/bpf/vanguard-eth0 status
+```
+
+`bpffs` must be mounted before any of this starts. Add to `/etc/fstab`:
 
 ```
 bpffs /sys/fs/bpf bpf defaults 0 0
 ```
+
+Two things the runbook explains at length and are worth stating here too: the
+unit ships in **monitor mode** and arming it is a deliberate, separate step; and
+a restart re-applies the config file over the live maps, so a live `set`,
+`monitor off` or `disable` is **reverted by the next restart** unless it is
+written back to the file.
 
 ---
 
