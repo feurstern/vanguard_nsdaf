@@ -43,31 +43,80 @@ StartLimitBurst=3
 [Service]
 Type=exec
 
-# If a previous instance was SIGKILLed, its XDP program is still attached and
-# this start would fail with EBUSY -- the loader does not pass
-# XDP_FLAGS_REPLACE. The helper detaches ONLY a program named `vanguard`, so an
-# unrelated XDP program (Cilium, Calico, a vendor agent) is left alone.
-# `-` so that a host without bpftool can still start.
+# Per-node overrides, if the file exists. Use it for anything that differs
+# between machines but not between policies -- most often the attach mode,
+# because a node whose NIC driver has no native XDP support needs skb:
+#
+#   # /etc/vanguard/eno1.env
+#   VANGUARD_RUN_ARGS=--mode skb
+#
+# Declared empty first so the expansion below is well defined without the file.
+Environment=VANGUARD_RUN_ARGS=
+EnvironmentFile=-/etc/vanguard/%I.env
+
+# A safety net for a stale attachment, NOT the normal detach path.
+#
+# On kernels 5.9 and later the program is attached with a bpf_link, and the
+# link is owned by this process: if it is SIGKILLed, or panics, or the machine
+# OOMs it, the kernel drops the link and the interface stops being filtered.
+# Vanguard fails OPEN. So the usual reason this helper existed -- "the previous
+# instance died and left the program attached" -- does not arise there.
+#
+# It is still worth running, for the netlink attach path on older kernels, and
+# for an attachment left by a different build. It detaches ONLY a program named
+# `vanguard`, so an unrelated XDP program (Cilium, Calico, a vendor agent) is
+# left alone. `-` so that a host without bpftool can still start.
 ExecStartPre=-/usr/local/libexec/vanguard-reclaim %I
 
 # --iface is passed explicitly rather than left to `general.interface` in the
 # file, so the instance name is what decides which NIC this protects. Without
 # it, copying eth0.toml to eth1.toml and forgetting to edit one line would
 # silently point the eth1 instance at eth0.
+#
+# --state-file is what makes `block` survive a reboot. The pinned maps live in
+# bpffs, which is RAM: a reboot empties it. The daemon writes the rules added
+# from the command line to this file every 30s and at shutdown, and reads it
+# back only when the pin directory had to be created -- so a plain restart,
+# where the maps are still there, never resurrects anything.
+#
+# $VANGUARD_RUN_ARGS is last so a per-node flag wins over what is above it.
 ExecStart=/usr/local/bin/vanguard-firewall \
     --pin-dir /sys/fs/bpf/vanguard-%I \
-    run --iface %I --config /etc/vanguard/%I.toml
+    run --iface %I --config /etc/vanguard/%I.toml \
+    --state-file /var/lib/vanguard/%I.state \
+    $VANGUARD_RUN_ARGS
+
+# `systemctl reload vanguard@%I` re-applies the policy file to the live maps:
+# limits rewritten, new entries added, entries this file installed and no
+# longer lists removed. The program is never detached, so there is no moment
+# when the interface is unprotected and no NIC queue reset -- which is why this
+# is the right way to roll out a policy change on a node carrying traffic.
+#
+# It does NOT re-read [general]: the interface, mode and pin directory belong
+# to the running process and need a restart to change.
+ExecReload=/usr/local/bin/vanguard-firewall \
+    --pin-dir /sys/fs/bpf/vanguard-%I \
+    apply --config /etc/vanguard/%I.toml
 
 # Runs after *every* stop, including one that ended in SIGKILL. After a clean
 # stop the program has already detached and this is a no-op.
 ExecStopPost=-/usr/local/libexec/vanguard-reclaim %I
 
+# --- state -----------------------------------------------------------------
+# Creates /var/lib/vanguard with the right ownership and keeps it across
+# restarts. 0700 because the file lists what this node is blocking, which is a
+# map of who has attacked it.
+StateDirectory=vanguard
+StateDirectoryMode=0700
+
 # --- shutdown --------------------------------------------------------------
-# Detach happens only by dropping the Ebpf handle at clean exit. SIGTERM is
-# polled as a flag on a ~200ms timeout, after which a final snapshot is read
-# and the process returns. 15s is ~70x the worst case, and it is the whole
-# difference between a clean detach and a SIGKILL that strands the XDP program
-# on the interface.
+# SIGTERM is polled as a flag on a ~200ms timeout, after which the daemon
+# writes its final state file, reads a last snapshot, and returns. Dropping the
+# Ebpf handle on the way out detaches the program.
+#
+# 15s is far more than that needs. It matters because a SIGKILL instead would
+# lose up to 30 seconds of live blocks -- everything since the last checkpoint.
+# (It would not strand the XDP program: see the ExecStartPre note above.)
 KillSignal=SIGTERM
 KillMode=mixed
 TimeoutStopSec=15
