@@ -10,10 +10,24 @@
 # /usr/local/share/doc/vanguard/README.md for the runbook.
 #
 # READ THIS BEFORE YOU TUNE ANYTHING LIVE:
-# a restart re-applies this file over the live maps -- `enabled` is forced back
-# on and every limit below is rewritten. So `set`, `monitor off` and `disable`
-# done on the command line are REVERTED by the next restart. Whatever you
-# settle on live must be written back here, or you will lose it.
+#
+# This file is the source of truth. A restart -- or `systemctl reload` --
+# re-applies it over the live maps:
+#
+#   * every limit below is rewritten, and `enabled` is forced back on, so
+#     `set`, `monitor off` and `disable` done on the command line are REVERTED.
+#     Whatever you settle on live must be written back here or you lose it;
+#   * every allowlist, blocklist and port-rule entry below is written in, and
+#     entries THIS FILE PUT THERE that it no longer lists are REMOVED. Deleting
+#     a line here and reloading really does remove the rule.
+#
+# Entries added from the command line are a separate matter: they carry no mark
+# saying they came from a file, so a reload leaves them exactly as they are.
+# `vanguard list blocklist` shows which is which in its `source` column.
+#
+# Reload rather than restart when you can. `systemctl reload vanguard@@IFACE@`
+# applies this file to the running maps without detaching the program, so there
+# is no unprotected moment and no NIC queue reset.
 
 [general]
 interface = "@IFACE@"
@@ -42,15 +56,26 @@ stats_interval = 0
 #
 # Get them from monitor mode, apply them live to watch the effect, then write
 # them back here. Bursts must be >= the sustained rate or startup rejects the
-# file. global_* are aggregates across all CPUs; the tool divides internally.
+# file.
 per_ip_pps = 0
 per_ip_burst = 0
 syn_pps = 0
 syn_burst = 0
 icmp_pps = 0
 icmp_burst = 0
+
+# The interface-wide backstop, given as an aggregate. The bucket is per-CPU, so
+# this is divided by the number of CPUs servicing @IFACE@'s RX queues before it
+# reaches the map. One flow lands on one queue and is therefore capped at one
+# CPU's share; a spoofed-source flood spreads across every queue and meets the
+# aggregate. `vanguard status` prints both numbers.
 global_pps = 0
 global_burst = 0
+
+# CPUs to divide the two figures above by. 0 = read @IFACE@'s RX queue count
+# from sysfs (for a bond, the sum over its members). Set it only if that count
+# is wrong here, or to keep the limits fixed across an `ethtool -L`.
+global_cpus = 0
 
 [policy]
 # Fragmentation is legitimate traffic; turning this on will break some of it.
@@ -86,8 +111,17 @@ event_sample_shift = 0
 # These sources are exempt from every check, including the rate limiters.
 # During an attack this is what keeps you able to log in and see what is
 # happening. Monitoring and backup sources belong here too.
+# List individual hosts, not whole RFC1918 prefixes. An allowlist entry is
+# checked before everything else, and nothing stops a forged packet claiming a
+# 10.x source -- so `"10.0.0.0/8"` here is a one-line bypass of this firewall
+# for anyone who notices. (drop_bogon_sources does not catch it: RFC1918 is
+# deliberately left alone, because on a colocation network it is routine.)
+#
+# On a Proxmox node this list should hold the jump host, monitoring, the backup
+# server, and -- if any cluster link rides this interface -- the other nodes'
+# addresses on it. See /usr/local/share/doc/vanguard/PROXMOX.md.
 allowlist = [
-  # "10.0.0.0/8",
+  # "192.0.2.10/32",   # jump host
 ]
 
 # Permanently blocked prefixes. Temporary blocks belong on the command line:
@@ -95,3 +129,26 @@ allowlist = [
 # whose expiry is enforced in the data plane and needs nothing in user space.
 blocklist = [
 ]
+
+
+# Port rules. `direction = "dst"` (the default) matches the port being attacked;
+# `direction = "src"` matches where the packet came from, which is the only way
+# to catch reflected amplification traffic -- it arrives FROM the reflector's
+# port to an arbitrary port on you. Source rules can only drop.
+#
+# Never put a source rule on 53, 123 or 443: those replies answer your own
+# hosts' queries, and dropping them breaks DNS, NTP and QUIC rather than any
+# attack. See /etc/vanguard/vanguard.example.toml for the annotated list.
+
+# [[port_rules]]
+# proto = "udp"
+# port = 11211
+# action = "drop"
+# note = "do not serve memcached to the internet"
+
+# [[port_rules]]
+# proto = "udp"
+# port = 11211
+# direction = "src"
+# action = "drop"
+# note = "and do not accept memcached reflections aimed at us"
