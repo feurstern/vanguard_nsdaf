@@ -8,6 +8,10 @@ default-members = ["vanguard", "vanguard-common"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
+# The toolchain the release image pins (deploy/Dockerfile.builder). Stated
+# here so that a dependency resolving to something newer fails at resolve
+# time, with the package named, instead of deep inside a build on the node.
+rust-version = "1.90"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/feurstern/vanguard"
 
