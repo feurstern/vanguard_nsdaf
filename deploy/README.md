@@ -3,6 +3,11 @@
 Operator guide: building a release, installing it as a systemd service, and
 running it day to day.
 
+On **Proxmox VE**, read [`PROXMOX.md`](PROXMOX.md) first. It covers the one
+decision this guide does not — which interface a hypervisor node should attach
+to — plus the corosync fencing risk and a cluster rollout. Everything here
+still applies.
+
 ## What you ship
 
 One file: **`vanguard-firewall`**, the binary produced by the `vanguard` crate.
@@ -22,9 +27,13 @@ the next packet.
 | Path | Mode | Purpose |
 |---|---|---|
 | `/usr/local/bin/vanguard-firewall` | 0755 | the whole product |
+| `/usr/local/bin/vanguard` | 0755 | wrapper that fills in `--pin-dir` |
+| `/usr/local/bin/vanguard-cluster` | 0755 | runs one command on every PVE node |
 | `/usr/local/libexec/vanguard-reclaim` | 0755 | stale-XDP recovery helper |
 | `/etc/systemd/system/vanguard@.service` | 0644 | template unit |
 | `/etc/vanguard/<iface>.toml` | 0640 | per-instance policy |
+| `/etc/vanguard/<iface>.env` | 0640 | optional per-node flags (`VANGUARD_RUN_ARGS`) |
+| `/var/lib/vanguard/<iface>.state` | 0600 | live rules, so they survive a reboot |
 | `/sys/fs/bpf/vanguard-<iface>/` | 0700 | pinned maps, created at runtime |
 
 ---
@@ -131,20 +140,27 @@ and they are sharing state.
 
 ---
 
-## 4. Every CLI command needs `--pin-dir`
+## 4. Addressing an instance
 
-The template uses a per-instance pin directory, and the flag goes **before** the
-subcommand. Without it you address the default `/sys/fs/bpf/vanguard` and get
-*"the firewall is not loaded"*. Put this in `/etc/profile.d/vanguard.sh`:
+The template uses a per-instance pin directory, and `vanguard-firewall` needs
+it named with `--pin-dir`, **before** the subcommand. Without it you address the
+default `/sys/fs/bpf/vanguard` and get *"the firewall is not loaded"*.
+
+The installed `vanguard` wrapper finds it for you:
 
 ```sh
-vg() {  # vg eth0 status   |   vg eth0 block 203.0.113.7
-    local iface=$1; shift
-    sudo vanguard-firewall --pin-dir "/sys/fs/bpf/vanguard-$iface" "$@"
-}
+vanguard status                     # the node's only instance
+vanguard -i bond0 status            # when a node runs more than one
+vanguard instances                  # what is loaded, and whether its unit is up
 ```
 
-Everything below uses that helper.
+It refuses to guess when a node has several instances, skips the test
+directories `cargo test` leaves behind, warns when the maps are pinned but the
+unit is not running — a status page that quietly stopped updating is worse than
+no status page — and re-runs itself under `sudo` when it has to.
+
+Everything below is written as `vanguard <command>`. The long form is always
+available: `vanguard-firewall --pin-dir /sys/fs/bpf/vanguard-eth0 <command>`.
 
 ---
 
@@ -154,41 +170,60 @@ This is the whole point of the tool's default posture. Do not compress it.
 
 ```sh
 # Day 0 -- before anything else, so an armed policy can never lock you out.
-vg eth0 allow 10.0.0.0/8
-vg eth0 allow 198.51.100.0/24            # monitoring, backups
+# Individual hosts. NOT a whole RFC1918 prefix: an allowlist entry is checked
+# before every other rule, and nothing stops a forged packet claiming a 10.x
+# source, so `allow 10.0.0.0/8` on an internet-facing NIC is a one-line bypass
+# of the firewall for anyone who notices.
+vanguard allow 198.51.100.10            # jump host
+vanguard allow 198.51.100.11            # monitoring
+vanguard allow 198.51.100.12            # backups
 #   ...and write the same entries into /etc/vanguard/eth0.toml's `allowlist`.
 
 # Day 0-1 -- watch. With every limit at 0, the only "would drop" rows should be
 # drop:tcp-flags, drop:bogon-src and drop:malformed. Any other row moving while
 # all limits are zero is worth understanding before you arm.
-vg eth0 stats --watch
-vg eth0 events
+vanguard stats --watch
+vanguard events
 
 # Day 1 -- thresholds from your observed peaks, not from a blog post. Monitor
 # mode is still on, so this changes what is counted, not what is dropped.
-vg eth0 set per-ip-pps 20000
-vg eth0 set per-ip-burst 40000
-vg eth0 set syn-pps 2000
-vg eth0 set syn-burst 4000
+vanguard set per-ip-pps 20000
+vanguard set per-ip-burst 40000
+vanguard set syn-pps 2000
+vanguard set syn-burst 4000
 
 # Day 2 -- watch the drop:rate-* rows. Those are the customers you are about to
 # disconnect. When that number is one you can defend, arm:
-vg eth0 monitor off
-vg eth0 status                            # "enforcing"
+vanguard monitor off
+vanguard status                            # "enforcing"
 ```
 
 ### Then write it back to the config file, or you will lose it
 
-**The single most important operational fact in this deployment.** Every start
-runs `apply_policy()`, which writes the config file over the live `CONFIG` map —
+**The single most important operational fact in this deployment.** Every start,
+and every `systemctl reload`, applies the config file to the live maps —
 forcing `enabled = 1` and rewriting every limit from the file. So:
 
 > A live `set`, a live `monitor off` and a live `disable` are **all reverted by
-> the next restart.**
+> the next restart or reload.**
 
-Blocklist and allowlist *entries* survive a restart (they live in pinned maps),
-but entries listed in the file are re-added, so a live `unblock` of a
-file-listed prefix comes back too.
+Rule *entries* are reconciled rather than merely merged. Every entry the file
+installs is marked as coming from the file, and on the next apply, **marked
+entries the file no longer lists are removed**:
+
+| | added from the file | added from the command line |
+|---|---|---|
+| in the file now | rewritten | left alone |
+| not in the file now | **removed** | left alone |
+
+So deleting a line and reloading really does delete the rule, and an incident
+block typed at 3am is never wiped by a routine config push. `vanguard list
+blocklist` shows which is which in its `source` column, and a start or reload
+prints every entry it removed.
+
+A live `unblock` of a prefix the file lists still comes back on the next apply —
+the file is the source of truth for what it owns. The CLI says so when you do
+it.
 
 After arming, edit `/etc/vanguard/eth0.toml`: set `monitor_only = false` and
 copy in the same numbers you applied live. Unknown keys are a hard error by
@@ -197,9 +232,9 @@ design, so a typo surfaces at the next restart.
 ### Rolling back, fastest first
 
 ```sh
-vg eth0 monitor on          # stop dropping, keep counting
-vg eth0 disable             # total pass-through, still attached
-vg eth0 set per-ip-pps 0    # lift one limiter
+vanguard monitor on          # stop dropping, keep counting
+vanguard disable             # total pass-through, still attached
+vanguard set per-ip-pps 0    # lift one limiter
 ```
 
 Prefer `disable` over `systemctl stop` during an incident: it is one map write,
@@ -212,12 +247,12 @@ no protection at all.
 ## 6. Live rule changes
 
 ```sh
-vg eth0 block 203.0.113.7
-vg eth0 block 203.0.113.0/24 --ttl 30m
-vg eth0 unblock 203.0.113.0/24        # exact prefix, not longest match
-vg eth0 allow 192.0.2.50
-vg eth0 port udp 11211 drop
-vg eth0 list blocklist
+vanguard block 203.0.113.7
+vanguard block 203.0.113.0/24 --ttl 30m
+vanguard unblock 203.0.113.0/24        # exact prefix, not longest match
+vanguard allow 192.0.2.50
+vanguard port udp 11211 drop
+vanguard list blocklist
 ```
 
 Two things catch people. `unblock` deletes by *exact* prefix — `list blocklist`
@@ -225,22 +260,68 @@ shows what is actually there. And a `--ttl` block expires in the data plane, so
 it lapses on time with nothing running in user space, but it is not swept from
 the map; `list` shows it as `expired`.
 
+Port rules come in two directions:
+
+```sh
+vanguard port udp 11211 drop          # nothing may reach udp/11211 here
+vanguard port udp 11211 drop --src    # nothing may arrive FROM udp/11211
+vanguard list ports                   # proto, port, dir, source, action
+```
+
+The source form is the one that catches a reflected amplification flood: those
+packets are replies from real memcached/chargen/SSDP servers, so they arrive
+*from* the reflector's port to an arbitrary port on you, and no
+destination-port rule can express that. Source rules can only `drop` — the
+sender picks its own source port, so a source `pass` would be an exemption any
+attacker could claim.
+
+**Never** put a source rule on 53, 123 or 443. Those are also the ports that
+answer your own hosts' DNS, NTP and QUIC queries; a source-drop there does not
+stop a DNS amplification attack so much as stop DNS. Rate limits are the tool
+for those.
+
+### Live rules now survive a reboot
+
+The maps live in bpffs, which is RAM, so a reboot empties them. The unit passes
+`--state-file /var/lib/vanguard/<iface>.state`; the daemon writes the
+command-line rules there every 30 seconds and at a clean stop, and reads them
+back **only when it had to create the pin directory** — after a reboot or an
+`unload`, never over maps that are still in place. A rule you removed while the
+daemon was down therefore stays removed.
+
+Two consequences worth knowing. A `SIGKILL` loses up to 30 seconds of blocks,
+which is the real reason `TimeoutStopSec` matters. And if the state file exists
+but cannot be read, the daemon starts anyway, says so, and **stops saving for
+that run** rather than overwriting a file whose contents it could not see.
+
 ---
 
 ## 7. Upgrade
 
 ```sh
-vg eth0 list blocklist > ~/blocklist-$(date +%F).txt     # save first
+vanguard list blocklist > ~/blocklist-$(date +%F).txt     # save first
 sudo ./install.sh --binary /tmp/vanguard-firewall        # atomic rename
 sudo systemctl restart vanguard@eth0
-vg eth0 status
+vanguard status
 ```
 
-Across the restart: SIGTERM → the loop notices within ~200 ms → final totals
-printed → the XDP program detaches → the maps stay pinned → the new process
-reuses them. The blocklist is never lost. The unprotected window is the few
-hundred milliseconds between detach and reattach, so **do not upgrade during an
-active attack** — apply live `set`/`block` instead and upgrade afterwards.
+Across the restart: SIGTERM → the loop notices within ~200 ms → the state file
+is written → final totals printed → the XDP program detaches → the maps stay
+pinned → the new process reuses them. The blocklist is never lost. The
+unprotected window is the few hundred milliseconds between detach and reattach,
+so **do not upgrade during an active attack** — apply live `set`/`block`
+instead and upgrade afterwards.
+
+For a *policy* change, do not restart at all:
+
+```sh
+sudo systemctl reload vanguard@eth0     # applies /etc/vanguard/eth0.toml
+```
+
+That rewrites the limits and reconciles the rule entries against the file
+without detaching the program. No unprotected window, and no NIC queue reset —
+which on some drivers is what a reattach costs. It does not re-read
+`[general]`: interface, mode and pin directory still need a restart.
 
 ### The one upgrade that is not a simple restart
 
@@ -250,9 +331,9 @@ mismatch from the loader, or *"the loaded data plane speaks ABI vN but this
 binary speaks vM"*. Recovery **discards every rule that existed only live**:
 
 ```sh
-vg eth0 list blocklist > ~/blocklist-$(date +%F).txt     # SAVE THIS FIRST
+vanguard list blocklist > ~/blocklist-$(date +%F).txt     # SAVE THIS FIRST
 sudo systemctl stop vanguard@eth0
-vg eth0 unload --confirm
+vanguard unload --confirm
 sudo systemctl start vanguard@eth0
 # re-add anything that was not in /etc/vanguard/eth0.toml
 ```
@@ -268,7 +349,7 @@ interface.
 ```sh
 sudo systemctl disable --now vanguard@eth0
 ip -d link show dev eth0                 # no prog/xdp line
-vg eth0 unload --confirm                 # discards rules and counters
+vanguard unload --confirm                 # discards rules and counters
 ```
 
 `unload` refuses without `--confirm`, and refuses any path outside a bpffs
@@ -293,20 +374,41 @@ ls -l $P                                         # 11 pins
 `status` printing *"No packets counted yet. Is the program attached?"* on a live
 interface means the attach did not take.
 
-Before trusting the deployment, run these three drills in a maintenance window.
+Before trusting the deployment, run these five drills in a maintenance window.
 Each proves something the happy path does not:
 
-1. **The blocklist survives a restart.** `vg eth0 block 203.0.113.7`, then
-   `systemctl restart vanguard@eth0`, then `vg eth0 list blocklist` — the entry
+1. **The blocklist survives a restart.** `vanguard block 203.0.113.7`, then
+   `systemctl restart vanguard@eth0`, then `vanguard list blocklist` — the entry
    must still be there. This is the central design promise.
-2. **A clean stop really detaches.** `systemctl stop vanguard@eth0`, then
-   `ip -d link show dev eth0` shows no `prog/xdp`. If it still does, the signal
-   path or `TimeoutStopSec` is wrong and every future restart will hit `EBUSY`.
-3. **SIGKILL recovery.** `systemctl kill -s SIGKILL vanguard@eth0`, confirm the
-   journal shows `vanguard-reclaim: detaching stale vanguard program`, then
-   `systemctl start` succeeds. **Then repeat with an unrelated XDP program
-   attached** and confirm the helper says *"is not vanguard; leaving it alone"*
-   and does not detach it. That second half is the half that matters.
+2. **It survives a reboot too.** `vanguard block 203.0.113.8`, wait 30 seconds
+   for the checkpoint (or `systemctl stop`, which forces one), `reboot`, then
+   `vanguard list blocklist`. Confirm `/var/lib/vanguard/eth0.state` exists and
+   is `0600`. Without the state file this entry is the one that would be gone.
+3. **Deleting a line from the config really deletes the rule.** Add a prefix to
+   `blocklist` in `/etc/vanguard/eth0.toml`, `systemctl reload vanguard@eth0`,
+   and see it in `vanguard list blocklist` with source `config`. Remove the line,
+   reload again: it must be gone, the journal must name it as removed, and a
+   separate prefix you blocked from the command line must still be there with
+   source `live`.
+4. **A clean stop really detaches.** `systemctl stop vanguard@eth0`, then
+   `ip -d link show dev eth0` shows no `prog/xdp`.
+5. **A hard kill fails open, and the helper is conservative.** `systemctl kill
+   -s SIGKILL vanguard@eth0`, then `ip -d link show dev eth0`.
+
+   On kernels 5.9 and later there should be **no `prog/xdp` line**: the
+   attachment is a `bpf_link` owned by the process, so the kernel tears it down
+   when the process dies. The interface is unfiltered until systemd restarts
+   the unit, and the reclaim helper has nothing to do. That is the designed
+   failure direction, and it is why your alerting must watch
+   `systemctl is-failed vanguard@eth0` rather than the drop counters.
+
+   If the program *is* still attached — an older kernel, where aya falls back
+   to a netlink attach — the journal should show `vanguard-reclaim: detaching
+   stale vanguard program` on the next start. **Then repeat with an unrelated
+   XDP program attached** and confirm the helper says *"is not vanguard;
+   leaving it alone"* and does not detach it. That second half is the half that
+   matters: a reclaim helper that detaches someone else's program during your
+   incident is worse than no helper.
 
 Keep an external ping and an SSH session running throughout. In monitor mode
 nothing can be dropped, so any connectivity change is caused by something other
@@ -321,6 +423,22 @@ cargo test --release --locked                                  # on the builder
 sudo -E cargo test --release --locked                          # needs root + a real kernel
 sudo VANGUARD_BIN=/usr/local/bin/vanguard-firewall ./scripts/netns-test.sh
 ```
+
+Neither needs root on a workstation if you have Docker — build as yourself in
+the builder image, then run the privileged bits in a container with its own
+bpffs and its own network namespace:
+
+```sh
+docker run --rm --user "$(id -u):$(id -g)" -e CARGO_HOME=/cargo \
+    -v "$PWD:/src" -v "$PWD/.cargo-home:/cargo" -w /src vanguard-builder \
+    cargo test --release --locked --no-run
+
+docker run --rm --privileged -v "$PWD:/src" -w /src vanguard-builder \
+    sh -c 'mount -t bpf bpffs /sys/fs/bpf && ./target/release/deps/prog_test_run-*'
+```
+
+Not `--network host`: that would put the test's veth pair and its XDP program
+on the real machine.
 
 The `netns-test.sh` run is the best gate available, because it honours
 `VANGUARD_BIN` and therefore exercises **the exact binary you are about to run
