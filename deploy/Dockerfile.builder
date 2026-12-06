@@ -25,6 +25,13 @@ FROM debian:12-slim
 # be no NEWER than bpf-linker's. Installing bpf-linker with the same pinned
 # toolchain that compiles the data plane satisfies that by construction rather
 # than by luck.
+#
+# RUST_VERSION must match `rust-version` in the workspace Cargo.toml. That key
+# is not decoration: it makes cargo's resolver pick dependency versions this
+# toolchain can actually compile. Without it a transitive crate that raised its
+# own MSRV gets selected and the build dies on a dependency nothing in this
+# repo names -- which is how `cargo-platform 0.3.3 requires rustc 1.91` broke
+# this image once. Raise both together, or neither.
 ARG RUST_VERSION=1.90.0
 ARG BPF_LINKER_VERSION=0.9.14
 
