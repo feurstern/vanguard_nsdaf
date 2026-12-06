@@ -68,6 +68,25 @@ pub fn drain(ring: &mut RingBuf<MapData>, limit: usize) -> Vec<DropEvent> {
     events
 }
 
+/// Throws away whatever is already in the ring, and says how much.
+///
+/// A ring buffer has one consumer position, so a reader that starts late
+/// inherits the backlog: under a flood that is a full ring of events from
+/// before the command was typed, which would scroll past looking like live
+/// traffic. The cap is about twice the ring's capacity in minimum-size
+/// records, so a ring being refilled as fast as it is drained cannot keep this
+/// looping for ever.
+pub fn discard_backlog(ring: &mut RingBuf<MapData>) -> usize {
+    let mut discarded = 0usize;
+    while discarded < 32768 {
+        match ring.next() {
+            Some(_) => discarded += 1,
+            None => break,
+        }
+    }
+    discarded
+}
+
 /// One event as a single log line.
 pub fn format_event(event: &DropEvent) -> String {
     let src = format_event_addr(event.family, event.src);

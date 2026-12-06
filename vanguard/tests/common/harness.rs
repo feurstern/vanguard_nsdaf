@@ -24,7 +24,9 @@ use aya::{
     programs::{TestRun, TestRunOptions, Xdp},
 };
 use vanguard::clock::monotonic_ns;
-use vanguard_common::{BlockEntry, Config, Counters, PortKey, REASON_COUNT};
+use vanguard_common::{
+    BlockEntry, Config, Counters, PORT_DIR_DST, PORT_DIR_SRC, PortKey, REASON_COUNT,
+};
 
 pub const XDP_ABORTED: u32 = 0;
 pub const XDP_DROP: u32 = 1;
@@ -225,15 +227,55 @@ impl Harness {
             .expect("inserting a v6 allowlist entry");
     }
 
+    /// A rule on the *destination* port -- the ordinary kind.
     pub fn port_rule(&mut self, proto: u8, port: u16, action: u32) {
+        self.port_rule_raw(PortKey::new(proto, port, PORT_DIR_DST), action);
+    }
+
+    /// A rule on the *source* port, which is how reflected amplification
+    /// traffic is recognised: it arrives *from* the reflector's port.
+    pub fn src_port_rule(&mut self, proto: u8, port: u16, action: u32) {
+        self.port_rule_raw(PortKey::new(proto, port, PORT_DIR_SRC), action);
+    }
+
+    /// Writes a port-rule value exactly as given, flag bits and all.
+    ///
+    /// The control plane marks entries it installed from the config file with
+    /// [`PORT_FLAG_CONFIG`]; the data plane has to mask that off before it
+    /// reads the action, and this is how that is tested.
+    pub fn port_rule_raw(&mut self, key: PortKey, value: u32) {
         let mut map: BpfHashMap<&mut MapData, PortKey, u32> = self
             .ebpf
             .map_mut("PORTRULES")
             .expect("PORTRULES map")
             .try_into()
             .expect("PORTRULES is a hash map");
-        map.insert(PortKey::new(proto, port), action, 0)
-            .expect("inserting a port rule");
+        map.insert(key, value, 0).expect("inserting a port rule");
+    }
+
+    /// Blocks an IPv4 prefix with a caller-supplied entry, so a test can set
+    /// the flags the config-file loader would have set.
+    pub fn block_v4_entry(&mut self, addr: [u8; 4], prefix: u32, entry: BlockEntry) {
+        let mut map: LpmTrie<&mut MapData, [u8; 4], BlockEntry> = self
+            .ebpf
+            .map_mut("BLOCKLIST4")
+            .expect("BLOCKLIST4 map")
+            .try_into()
+            .expect("BLOCKLIST4 is an LPM trie");
+        map.insert(&Key::new(prefix, addr), entry, 0)
+            .expect("inserting a blocklist entry");
+    }
+
+    /// Allowlists an IPv4 prefix with a caller-supplied marker value.
+    pub fn allow_v4_value(&mut self, addr: [u8; 4], prefix: u32, value: u8) {
+        let mut map: LpmTrie<&mut MapData, [u8; 4], u8> = self
+            .ebpf
+            .map_mut("ALLOWLIST4")
+            .expect("ALLOWLIST4 map")
+            .try_into()
+            .expect("ALLOWLIST4 is an LPM trie");
+        map.insert(&Key::new(prefix, addr), value, 0)
+            .expect("inserting an allowlist entry");
     }
 
     // ----------------------------------------------------------------- verdicts

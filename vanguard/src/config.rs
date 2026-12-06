@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, bail};
 use serde::Deserialize;
-use vanguard_common::{Config as BpfConfig, PORT_ACTION_DROP, PORT_ACTION_PASS, PortKey};
+use vanguard_common::{
+    Config as BpfConfig, PORT_ACTION_DROP, PORT_ACTION_PASS, PORT_DIR_DST, PORT_DIR_SRC, PortKey,
+};
 
 use crate::net::{Cidr, parse_proto};
 
@@ -100,13 +102,21 @@ pub struct Limits {
     pub icmp_pps: u32,
     #[serde(default)]
     pub icmp_burst: u32,
-    /// Interface-wide budget, expressed as an aggregate across all CPUs. The
-    /// loader divides it by the CPU count before writing it to the map, because
-    /// the bucket lives in a per-CPU array.
+    /// Interface-wide budget, expressed as an aggregate for the interface. The
+    /// bucket lives in a per-CPU array, so the loader divides this by the
+    /// number of CPUs that receive the interface's traffic -- see
+    /// `global_cpus`.
     #[serde(default)]
     pub global_pps: u64,
     #[serde(default)]
     pub global_burst: u64,
+    /// How many CPUs the interface-wide budget is split across. `0` (the
+    /// default) detects it: the interface's RX queue count -- summed over the
+    /// members of a bond -- capped at the number of online CPUs. Set it by
+    /// hand only when the queues' interrupts share CPUs, which detection
+    /// cannot see (check `/proc/interrupts`).
+    #[serde(default)]
+    pub global_cpus: u32,
 }
 
 #[derive(Debug, Deserialize)]
@@ -165,6 +175,11 @@ pub struct PortRule {
     pub port: u16,
     /// `drop` or `pass`.
     pub action: String,
+    /// `dst` (the default) matches the destination port; `src` matches the
+    /// source port, which is how reflection floods are recognised. Source
+    /// rules can only `drop`.
+    #[serde(default)]
+    pub direction: Option<String>,
     #[serde(default)]
     pub note: Option<String>,
 }
@@ -175,7 +190,60 @@ pub struct ResolvedConfig {
     pub file: FileConfig,
     pub allowlist: Vec<Cidr>,
     pub blocklist: Vec<Cidr>,
+    /// Keys carry the direction. Values are bare actions; the loader adds the
+    /// config-origin flag when it writes them.
     pub port_rules: Vec<(PortKey, u32)>,
+}
+
+/// Parses a port-rule direction as written in the config file.
+pub fn parse_direction(s: &str) -> anyhow::Result<u8> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "dst" | "destination" => Ok(PORT_DIR_DST),
+        "src" | "source" => Ok(PORT_DIR_SRC),
+        other => bail!("unknown port-rule direction `{other}`; expected `dst` or `src`"),
+    }
+}
+
+/// The word `list ports` and the state file use for a direction.
+pub const fn direction_name(dir: u8) -> &'static str {
+    if dir == PORT_DIR_SRC { "src" } else { "dst" }
+}
+
+/// Refuses a source-port `pass`.
+///
+/// The source port is chosen by whoever sends the packet, so a rule that
+/// exempted a source port from the per-source limiters would be an exemption
+/// any attacker could claim by picking that port. The data plane ignores such
+/// an entry anyway; refusing it here means nobody believes one is in force.
+pub fn check_port_rule(dir: u8, action: u32, proto: &str, port: u16) -> anyhow::Result<()> {
+    if dir == PORT_DIR_SRC && action == PORT_ACTION_PASS {
+        bail!(
+            "a source-port rule can only drop ({proto}/{port}): the sender chooses its own \
+             source port, so `pass` would let any attacker exempt itself from the rate limiters"
+        );
+    }
+    Ok(())
+}
+
+/// Which entries a restart should delete from a live map: the ones the config
+/// file put there (`from_config`) that the file no longer lists.
+///
+/// Entries added on the command line are never returned -- the file has no
+/// opinion about them. This is the whole reconciliation rule, kept as a pure
+/// function so it is tested without a kernel.
+pub fn stale_config_entries<K: Ord + Clone>(
+    present: impl IntoIterator<Item = (K, bool)>,
+    desired: &[K],
+) -> Vec<K> {
+    let desired: std::collections::BTreeSet<&K> = desired.iter().collect();
+    let mut stale: Vec<K> = present
+        .into_iter()
+        .filter(|(key, from_config)| *from_config && !desired.contains(key))
+        .map(|(key, _)| key)
+        .collect();
+    stale.sort();
+    stale.dedup();
+    stale
 }
 
 impl FileConfig {
@@ -221,10 +289,28 @@ impl FileConfig {
                     rule.port
                 ),
             };
+            let dir = match &rule.direction {
+                Some(d) => parse_direction(d)
+                    .with_context(|| format!("port rule for {}/{}", rule.proto, rule.port))?,
+                None => PORT_DIR_DST,
+            };
             if rule.port == 0 {
                 bail!("port rule for {} has port 0", rule.proto);
             }
-            port_rules.push((PortKey::new(proto, rule.port), action));
+            check_port_rule(dir, action, &rule.proto, rule.port)?;
+            let key = PortKey::new(proto, rule.port, dir);
+            // Two rules for one key would silently resolve to whichever came
+            // last -- a `drop` overridden by a later `pass` is exactly the kind
+            // of mistake that should stop the file loading.
+            if port_rules.iter().any(|(existing, _)| *existing == key) {
+                bail!(
+                    "there are two port rules for {}/{} ({}); keep one",
+                    rule.proto,
+                    rule.port,
+                    direction_name(dir)
+                );
+            }
+            port_rules.push((key, action));
         }
 
         if self.policy.aggregate_prefix_v4 > 32 {
@@ -281,14 +367,27 @@ fn check_burst(name: &str, pps: u32, burst: u32) -> anyhow::Result<()> {
 }
 
 impl ResolvedConfig {
+    /// The number of per-CPU buckets the interface-wide budget is split
+    /// across: `limits.global_cpus` when the file sets it, otherwise what the
+    /// loader `detected` for the interface. Never zero.
+    pub fn global_divisor(&self, detected: u32) -> u32 {
+        match self.file.limits.global_cpus {
+            0 => detected.max(1),
+            manual => manual,
+        }
+    }
+
     /// Builds the struct that goes into slot 0 of the config map.
     ///
-    /// `nr_cpus` divides the interface-wide budget because the backstop bucket
+    /// `divisor` splits the interface-wide budget because the backstop bucket
     /// lives in a per-CPU array: each CPU refills its own share independently,
-    /// so writing the aggregate into every slot would multiply the real limit by
-    /// the core count.
-    pub fn to_bpf_config(&self, nr_cpus: u32) -> BpfConfig {
-        let cpus = nr_cpus.max(1) as u64;
+    /// so writing the aggregate into every slot would multiply the real limit
+    /// by the number of receiving CPUs. It must be the number of CPUs that
+    /// actually *receive* the interface's packets -- see [`Self::global_divisor`]
+    /// -- not every CPU the machine could bring online, or the real limit ends
+    /// up a fraction of the configured one.
+    pub fn to_bpf_config(&self, divisor: u32) -> BpfConfig {
+        let cpus = divisor.max(1) as u64;
         let per_cpu = |aggregate: u64| -> u32 {
             if aggregate == 0 {
                 return 0;
@@ -316,6 +415,7 @@ impl ResolvedConfig {
             drop_bogon_sources: u32::from(self.file.policy.drop_bogon_sources),
             drop_malformed: u32::from(self.file.policy.drop_malformed),
             event_sample_shift: self.file.policy.event_sample_shift,
+            global_divisor: u32::try_from(cpus).unwrap_or(u32::MAX),
             ..BpfConfig::default()
         }
     }
@@ -342,7 +442,11 @@ pub const TUNABLES: &[&str] = &[
 ];
 
 /// A validated edit to the live config, ready to apply once the maps are open.
-pub type ConfigEdit = Box<dyn FnOnce(&mut BpfConfig)>;
+///
+/// Fallible because one check can only happen at apply time: the
+/// interface-wide budget is divided by the divisor stored in the live config,
+/// and only then is it known whether the per-CPU share fits.
+pub type ConfigEdit = Box<dyn FnOnce(&mut BpfConfig) -> anyhow::Result<()>>;
 
 /// Validates one `key value` pair and returns the edit it implies.
 ///
@@ -351,15 +455,12 @@ pub type ConfigEdit = Box<dyn FnOnce(&mut BpfConfig)>;
 /// on a machine where the firewall happens not to be running would report "the
 /// firewall is not loaded" and leave the actual typo undiscovered.
 ///
-/// `nr_cpus` is needed because the interface-wide budget is given as an
-/// aggregate but stored per CPU.
-pub fn parse_setting(
-    key: &str,
-    value: &str,
-    nr_cpus: u32,
-) -> anyhow::Result<ConfigEdit> {
+/// `global-pps` and `global-burst` are given as an aggregate for the interface
+/// but stored per receiving CPU. The edit divides by `global_divisor` from the
+/// live config -- the number the daemon detected (or was told) at start -- so a
+/// value set here means exactly what the same value means in the config file.
+pub fn parse_setting(key: &str, value: &str) -> anyhow::Result<ConfigEdit> {
     let normalised = key.trim().to_ascii_lowercase().replace('_', "-");
-    let cpus = u64::from(nr_cpus.max(1));
 
     let number = || -> anyhow::Result<u64> {
         value
@@ -385,21 +486,34 @@ pub fn parse_setting(
             other => bail!("`{other}` is not a boolean; use on or off"),
         }
     };
-    // The aggregate is divided across CPUs, rounding up so that a small limit
-    // never lands on zero and silently disables the limiter that was asked for.
-    let per_cpu = || -> anyhow::Result<u32> {
-        let aggregate = number()?;
+    // The aggregate is divided across the receiving CPUs at apply time,
+    // rounding up so that a small limit never lands on zero and silently
+    // disables the limiter that was asked for. Zero stays zero: unlimited.
+    let per_cpu = |aggregate: u64, divisor: u32, name: &str| -> anyhow::Result<u32> {
         if aggregate == 0 {
             return Ok(0);
         }
-        u32::try_from(aggregate.div_ceil(cpus))
-            .with_context(|| format!("{aggregate} is too large for {normalised}"))
+        u32::try_from(aggregate.div_ceil(u64::from(divisor.max(1))))
+            .with_context(|| format!("{aggregate} is too large for {name}"))
     };
 
     macro_rules! set {
         ($field:ident = $v:expr) => {{
             let v = $v;
-            Ok(Box::new(move |cfg: &mut BpfConfig| cfg.$field = v))
+            Ok(Box::new(move |cfg: &mut BpfConfig| {
+                cfg.$field = v;
+                Ok(())
+            }))
+        }};
+    }
+    macro_rules! set_per_cpu {
+        ($field:ident) => {{
+            let aggregate = number()?;
+            let name = normalised.clone();
+            Ok(Box::new(move |cfg: &mut BpfConfig| {
+                cfg.$field = per_cpu(aggregate, cfg.global_divisor, &name)?;
+                Ok(())
+            }))
         }};
     }
 
@@ -410,8 +524,8 @@ pub fn parse_setting(
         "syn-burst" => set!(syn_burst = as_u32()?),
         "icmp-pps" => set!(icmp_pps = as_u32()?),
         "icmp-burst" => set!(icmp_burst = as_u32()?),
-        "global-pps" => set!(global_pps_per_cpu = per_cpu()?),
-        "global-burst" => set!(global_burst_per_cpu = per_cpu()?),
+        "global-pps" => set_per_cpu!(global_pps_per_cpu),
+        "global-burst" => set_per_cpu!(global_burst_per_cpu),
         "aggregate-prefix-v4" => set!(aggregate_prefix_v4 = bounded(32)?),
         "aggregate-prefix-v6" => set!(aggregate_prefix_v6 = bounded(128)?),
         "drop-fragments" => set!(drop_fragments = boolean()?),
@@ -466,7 +580,7 @@ note = "memcached amplification"
         assert_eq!(resolved.allowlist.len(), 2);
         assert_eq!(resolved.blocklist.len(), 1);
         assert_eq!(resolved.port_rules.len(), 1);
-        assert_eq!(resolved.port_rules[0].0, PortKey::new(17, 11211));
+        assert_eq!(resolved.port_rules[0].0, PortKey::new(17, 11211, PORT_DIR_DST));
         assert_eq!(resolved.port_rules[0].1, PORT_ACTION_DROP);
     }
 
@@ -601,18 +715,23 @@ global_burst = 20
     ///
     /// The `map(drop)` discards the boxed closure, which has no `Debug` impl
     /// and so cannot go through `unwrap_err` directly.
-    fn setting_err(key: &str, value: &str, cpus: u32) -> String {
-        parse_setting(key, value, cpus)
+    fn setting_err(key: &str, value: &str) -> String {
+        parse_setting(key, value)
             .map(drop)
             .unwrap_err()
             .to_string()
     }
 
-    /// Applies a setting to a default config and hands it back.
-    fn apply(key: &str, value: &str, cpus: u32) -> anyhow::Result<BpfConfig> {
-        let edit = parse_setting(key, value, cpus)?;
-        let mut cfg = BpfConfig::default();
-        edit(&mut cfg);
+    /// Applies a setting to a default config whose live divisor is `divisor`,
+    /// as if the daemon had detected that many receiving CPUs, and hands it
+    /// back.
+    fn apply(key: &str, value: &str, divisor: u32) -> anyhow::Result<BpfConfig> {
+        let edit = parse_setting(key, value)?;
+        let mut cfg = BpfConfig {
+            global_divisor: divisor,
+            ..BpfConfig::default()
+        };
+        edit(&mut cfg)?;
         Ok(cfg)
     }
 
@@ -669,21 +788,21 @@ global_burst = 20
 
     #[test]
     fn out_of_range_tunables_are_rejected_with_the_range() {
-        let err = setting_err("aggregate-prefix-v4", "33", 4);
+        let err = setting_err("aggregate-prefix-v4", "33");
         assert!(err.contains("0-32"), "range not stated: {err}");
 
-        assert!(parse_setting("aggregate-prefix-v6", "129", 4).is_err());
-        assert!(parse_setting("event-sample-shift", "32", 4).is_err());
+        assert!(parse_setting("aggregate-prefix-v6", "129").is_err());
+        assert!(parse_setting("event-sample-shift", "32").is_err());
 
         // The boundaries themselves are fine.
-        assert!(parse_setting("aggregate-prefix-v4", "32", 4).is_ok());
-        assert!(parse_setting("aggregate-prefix-v6", "128", 4).is_ok());
-        assert!(parse_setting("event-sample-shift", "31", 4).is_ok());
+        assert!(parse_setting("aggregate-prefix-v4", "32").is_ok());
+        assert!(parse_setting("aggregate-prefix-v6", "128").is_ok());
+        assert!(parse_setting("event-sample-shift", "31").is_ok());
     }
 
     #[test]
     fn a_non_numeric_value_is_rejected() {
-        let err = setting_err("per-ip-pps", "lots", 4);
+        let err = setting_err("per-ip-pps", "lots");
         assert!(err.contains("not a number"), "{err}");
     }
 
@@ -691,7 +810,7 @@ global_burst = 20
     /// `per-ip-pss` should not have to go and read the source.
     #[test]
     fn an_unknown_key_lists_what_is_available() {
-        let err = setting_err("per-ip-pss", "1000", 4);
+        let err = setting_err("per-ip-pss", "1000");
         assert!(err.contains("unknown setting"), "{err}");
         assert!(err.contains("per-ip-pps"), "did not suggest the real key: {err}");
     }
@@ -710,6 +829,142 @@ global_burst = 20
     #[test]
     fn a_cpu_count_of_zero_does_not_divide_by_zero() {
         assert_eq!(apply("global-pps", "1000", 0).unwrap().global_pps_per_cpu, 1000);
+    }
+
+    /// The regression the divisor exists for: `set` used to divide by every
+    /// CPU the kernel *could* bring online, while the config file was meant
+    /// to mean the same number. Both now divide by the live divisor.
+    #[test]
+    fn set_global_pps_divides_by_the_live_divisor_not_the_machine() {
+        // A 64-CPU host whose NIC has 4 RX queues: 4 buckets, not 64.
+        assert_eq!(apply("global-pps", "400000", 4).unwrap().global_pps_per_cpu, 100_000);
+        assert_eq!(apply("global-burst", "800000", 4).unwrap().global_burst_per_cpu, 200_000);
+    }
+
+    #[test]
+    fn a_per_cpu_share_too_large_for_the_map_is_refused_at_apply_time() {
+        // u32::MAX * 2 on one CPU cannot be stored; on two CPUs it can.
+        let huge = (u64::from(u32::MAX) * 2).to_string();
+        assert!(apply("global-pps", &huge, 1).is_err());
+        assert_eq!(
+            apply("global-pps", &huge, 2).unwrap().global_pps_per_cpu,
+            u32::MAX
+        );
+    }
+
+    // ------------------------------------------------- divisor and directions
+
+    #[test]
+    fn the_resolved_divisor_prefers_the_manual_override() {
+        let auto: FileConfig = toml::from_str("[limits]\n").unwrap();
+        let auto = auto.resolve().unwrap();
+        assert_eq!(auto.global_divisor(6), 6);
+        // Detection can fail and report zero; the result is still usable.
+        assert_eq!(auto.global_divisor(0), 1);
+
+        let manual: FileConfig = toml::from_str("[limits]\nglobal_cpus = 2\n").unwrap();
+        let manual = manual.resolve().unwrap();
+        assert_eq!(manual.global_divisor(6), 2);
+    }
+
+    #[test]
+    fn the_divisor_used_is_recorded_in_the_live_config() {
+        // `set global-pps` reads it back later, so it has to be there.
+        let cfg: FileConfig = toml::from_str("").unwrap();
+        assert_eq!(cfg.resolve().unwrap().to_bpf_config(4).global_divisor, 4);
+        let cfg: FileConfig = toml::from_str("").unwrap();
+        assert_eq!(cfg.resolve().unwrap().to_bpf_config(0).global_divisor, 1);
+    }
+
+    #[test]
+    fn a_source_port_rule_parses_and_resolves() {
+        let cfg: FileConfig = toml::from_str(
+            "[[port_rules]]\nproto = \"udp\"\nport = 11211\naction = \"drop\"\ndirection = \"src\"\n",
+        )
+        .unwrap();
+        let resolved = cfg.resolve().unwrap();
+        assert_eq!(
+            resolved.port_rules,
+            vec![(PortKey::new(17, 11211, PORT_DIR_SRC), PORT_ACTION_DROP)]
+        );
+    }
+
+    #[test]
+    fn a_rule_without_a_direction_matches_the_destination_port() {
+        let cfg: FileConfig =
+            toml::from_str("[[port_rules]]\nproto = \"tcp\"\nport = 22\naction = \"pass\"\n")
+                .unwrap();
+        assert_eq!(cfg.resolve().unwrap().port_rules[0].0.dir, PORT_DIR_DST);
+    }
+
+    /// Anyone can send from any source port, so a source-port exemption from
+    /// the rate limiters is an exemption for every attacker.
+    #[test]
+    fn a_source_port_pass_rule_is_refused_with_the_reason() {
+        let cfg: FileConfig = toml::from_str(
+            "[[port_rules]]\nproto = \"udp\"\nport = 53\naction = \"pass\"\ndirection = \"src\"\n",
+        )
+        .unwrap();
+        let err = cfg.resolve().unwrap_err().to_string();
+        assert!(err.contains("can only drop"), "{err}");
+    }
+
+    #[test]
+    fn an_unknown_direction_is_refused() {
+        let cfg: FileConfig = toml::from_str(
+            "[[port_rules]]\nproto = \"udp\"\nport = 53\naction = \"drop\"\ndirection = \"up\"\n",
+        )
+        .unwrap();
+        assert!(cfg.resolve().is_err());
+    }
+
+    #[test]
+    fn duplicate_port_rules_are_refused() {
+        let cfg: FileConfig = toml::from_str(
+            "[[port_rules]]\nproto = \"udp\"\nport = 1194\naction = \"drop\"\n\
+             [[port_rules]]\nproto = \"udp\"\nport = 1194\naction = \"pass\"\n",
+        )
+        .unwrap();
+        let err = cfg.resolve().unwrap_err().to_string();
+        assert!(err.contains("two port rules"), "{err}");
+
+        // The same port in both directions is two different rules.
+        let cfg: FileConfig = toml::from_str(
+            "[[port_rules]]\nproto = \"udp\"\nport = 11211\naction = \"drop\"\n\
+             [[port_rules]]\nproto = \"udp\"\nport = 11211\naction = \"drop\"\ndirection = \"src\"\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.resolve().unwrap().port_rules.len(), 2);
+    }
+
+    #[test]
+    fn directions_round_trip_through_their_names() {
+        for dir in [PORT_DIR_DST, PORT_DIR_SRC] {
+            assert_eq!(parse_direction(direction_name(dir)).unwrap(), dir);
+        }
+        assert_eq!(parse_direction("Source").unwrap(), PORT_DIR_SRC);
+    }
+
+    // --------------------------------------------------------- reconciliation
+
+    /// The rule that makes a restart able to remove what the file no longer
+    /// lists, without ever touching what an operator added by hand.
+    #[test]
+    fn only_config_entries_the_file_dropped_are_stale() {
+        let present = vec![("kept", true), ("dropped", true), ("live", false)];
+        assert_eq!(stale_config_entries(present, &["kept"]), vec!["dropped"]);
+    }
+
+    #[test]
+    fn a_live_entry_is_never_stale_even_if_the_file_never_listed_it() {
+        let present = vec![("live-a", false), ("live-b", false)];
+        assert!(stale_config_entries(present, &[]).is_empty());
+    }
+
+    #[test]
+    fn an_empty_file_removes_every_config_entry() {
+        let present = vec![(2, true), (1, true), (3, false)];
+        assert_eq!(stale_config_entries(present, &[]), vec![1, 2]);
     }
 
     fn example_config_text() -> String {
@@ -783,6 +1038,13 @@ global_burst = 20
         );
     }
 
+    /// Whether a commented line is a list entry: a quoted string, a comma, and
+    /// optionally a comment saying what it is.
+    fn is_list_entry(rest: &str) -> bool {
+        let code = rest.split_once(" #").map_or(rest, |(code, _)| code).trim();
+        code.starts_with('"') && code.ends_with("\",")
+    }
+
     /// Uncomments the suggestions in the example file.
     ///
     /// Deliberately a state machine rather than a per-line guess. The prose in
@@ -804,10 +1066,12 @@ global_burst = 20
                     out.push(rest.to_string());
                 }
                 Some(rest) if in_table_block => out.push(rest.to_string()),
-                // A quoted string ending in a comma is a list entry.
-                Some(rest) if rest.starts_with('"') && rest.ends_with("\",") => {
-                    out.push(format!("  {rest}"));
-                }
+                // A quoted string ending in a comma is a list entry. The
+                // entries in the example carry a trailing comment saying what
+                // the host is -- which is how a real allowlist should be
+                // written -- so that is stripped before the shape is checked.
+                // TOML allows it inside an array, so the line stays valid.
+                Some(rest) if is_list_entry(rest) => out.push(format!("  {rest}")),
                 // Anything else -- prose, a blank line, a real setting --
                 // closes an open block and passes through untouched.
                 _ => {
@@ -848,6 +1112,36 @@ global_burst = 20
             !resolved.blocklist.is_empty(),
             "the uncommenting transform found no blocklist entries"
         );
+        // The example must demonstrate source rules, not just describe them:
+        // they are the half of the port policy an operator is least likely to
+        // think of, and a file that only shows destination rules teaches that
+        // destination rules are all there is.
+        assert!(
+            resolved
+                .port_rules
+                .iter()
+                .any(|(key, _)| key.dir == PORT_DIR_SRC),
+            "the example has no source-port rule to copy"
+        );
+        assert!(
+            resolved
+                .port_rules
+                .iter()
+                .any(|(key, _)| key.dir == PORT_DIR_DST),
+            "the example has no destination-port rule to copy"
+        );
+        // Every reflection source the example suggests dropping must be one
+        // the machine never legitimately queries. 53, 123 and 443 are answers
+        // to questions your own hosts asked, and dropping those breaks DNS,
+        // NTP and QUIC rather than any attack.
+        for (key, _) in &resolved.port_rules {
+            assert!(
+                key.dir != PORT_DIR_SRC || !matches!(key.port, 53 | 123 | 443),
+                "the example suggests a source-drop rule on port {}, which would \
+                 break the replies to this machine's own queries",
+                key.port
+            );
+        }
     }
 
     #[test]

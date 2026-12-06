@@ -15,6 +15,7 @@ pub mod events;
 pub mod loader;
 pub mod maps;
 pub mod net;
+pub mod state;
 pub mod stats;
 
 /// The compiled XDP data plane, embedded in this binary.

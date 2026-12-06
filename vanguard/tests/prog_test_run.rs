@@ -15,9 +15,10 @@ use common::{
     packet::*,
 };
 use vanguard_common::{
-    PORT_ACTION_DROP, PORT_ACTION_PASS, R_BAD_TCP_FLAGS, R_BLOCKLIST, R_BOGON_SRC, R_FRAGMENT,
+    ALLOW_CONFIG, BLOCK_FLAG_CONFIG, BlockEntry, PORT_ACTION_DROP, PORT_ACTION_PASS, PORT_DIR_DST,
+    PORT_DIR_SRC, PORT_FLAG_CONFIG, PortKey, R_BAD_TCP_FLAGS, R_BLOCKLIST, R_BOGON_SRC, R_FRAGMENT,
     R_MALFORMED, R_PASS_ALLOWLIST, R_PASS_NON_IP, R_PORT_RULE, R_RATE_GLOBAL, R_RATE_ICMP,
-    R_RATE_IP, R_RATE_SYN,
+    R_RATE_IP, R_RATE_SYN, R_SRC_PORT_RULE,
     packet::{IPPROTO_TCP, IPPROTO_UDP, TCP_ACK, TCP_FIN, TCP_PSH, TCP_RST, TCP_SYN, TCP_URG},
 };
 
@@ -525,6 +526,139 @@ kernel_test! {
         assert!(
             passed < 50,
             "the interface-wide budget did not apply to an exempt port ({passed}/50 passed)"
+        );
+    }
+}
+
+// ======================================================= source port rules
+
+kernel_test! {
+    /// The case destination-port rules cannot cover.
+    ///
+    /// In a reflection flood the packets are *replies* from a real service:
+    /// they come from UDP 11211 on thousands of innocent memcached servers to
+    /// an arbitrary port on the victim. There is no destination port to name,
+    /// which is why the source side has to be matchable at all.
+    fn a_source_port_drop_rule_catches_reflected_traffic(h: Harness) {
+        h.src_port_rule(IPPROTO_UDP, 11211, PORT_ACTION_DROP);
+
+        assert_eq!(h.verdict(&udp_v4(ATTACKER, SERVER, 11211, 40000, 1400)), XDP_DROP);
+        assert_eq!(h.counter(R_SRC_PORT_RULE).packets, 1);
+        // Counted under its own reason, not lumped in with destination rules.
+        assert_eq!(h.counter(R_PORT_RULE).packets, 0);
+
+        // The destination port is irrelevant: that is the point.
+        assert_eq!(h.verdict(&udp_v4(ATTACKER, SERVER, 11211, 1, 1400)), XDP_DROP);
+        assert_eq!(h.verdict(&udp_v4(ATTACKER, SERVER, 11211, 65535, 1400)), XDP_DROP);
+    }
+}
+
+kernel_test! {
+    /// TCP reflection (SYN/ACK floods from real web servers) works the same way.
+    fn a_source_port_rule_applies_to_tcp_too(h: Harness) {
+        h.src_port_rule(IPPROTO_TCP, 80, PORT_ACTION_DROP);
+
+        assert_eq!(h.verdict(&tcp_v4(ATTACKER, SERVER, 80, 40000, TCP_SYN | TCP_ACK)), XDP_DROP);
+        assert_eq!(h.counter(R_SRC_PORT_RULE).packets, 1);
+        // The same number used as a destination -- ordinary web traffic -- is
+        // untouched. A rule on one direction must never leak into the other.
+        assert_eq!(h.verdict(&tcp_v4(CUSTOMER, SERVER, 40000, 80, TCP_SYN)), XDP_PASS);
+    }
+}
+
+kernel_test! {
+    /// The two directions are separate keys, so neither sees the other's rules.
+    fn the_two_directions_do_not_see_each_others_rules(h: Harness) {
+        h.port_rule(IPPROTO_UDP, 1900, PORT_ACTION_DROP);      // dst only
+        h.src_port_rule(IPPROTO_UDP, 19, PORT_ACTION_DROP);    // src only
+
+        // Each rule fires on its own side...
+        assert_eq!(h.verdict(&udp_v4(ATTACKER, SERVER, 40000, 1900, 20)), XDP_DROP);
+        assert_eq!(h.verdict(&udp_v4(ATTACKER, SERVER, 19, 40000, 20)), XDP_DROP);
+        // ...and on neither the other.
+        assert_eq!(h.verdict(&udp_v4(ATTACKER, SERVER, 1900, 40000, 20)), XDP_PASS);
+        assert_eq!(h.verdict(&udp_v4(ATTACKER, SERVER, 40000, 19, 20)), XDP_PASS);
+    }
+}
+
+kernel_test! {
+    /// A destination `pass` must not rescue traffic a source rule condemns.
+    ///
+    /// Otherwise exempting DNS (`udp/53 pass`) would quietly reopen the
+    /// machine to every DNS-source reflection packet aimed at port 53.
+    fn a_source_drop_beats_a_destination_pass(h: Harness) {
+        h.port_rule(IPPROTO_UDP, 53, PORT_ACTION_PASS);
+        h.src_port_rule(IPPROTO_UDP, 53, PORT_ACTION_DROP);
+
+        assert_eq!(h.verdict(&udp_v4(ATTACKER, SERVER, 53, 53, 500)), XDP_DROP);
+        assert_eq!(h.counter(R_SRC_PORT_RULE).packets, 1);
+    }
+}
+
+kernel_test! {
+    /// A `pass` on a source port is ignored by the data plane.
+    ///
+    /// The sender picks its own source port, so honouring it would hand every
+    /// attacker a one-word exemption from the rate limiters. The control plane
+    /// refuses to write such a rule; this is the backstop for one that reached
+    /// the map anyway -- an older build, or a hand-edited map.
+    fn a_source_pass_rule_grants_no_exemption(h: Harness) {
+        h.port_rule_raw(PortKey::new(IPPROTO_UDP, 12345, PORT_DIR_SRC), PORT_ACTION_PASS);
+        h.tweak_config(|cfg| {
+            cfg.per_ip_pps = 1;
+            cfg.per_ip_burst = 1;
+        });
+
+        let packet = udp_v4(ATTACKER, SERVER, 12345, 40000, 20);
+        let passed = h.count_passes(&packet, 50);
+        assert!(
+            passed < 50,
+            "a source-port `pass` exempted traffic from the per-source limit ({passed}/50 passed)"
+        );
+    }
+}
+
+// =================================================== config-origin markers
+
+kernel_test! {
+    /// The control plane marks entries that came from the config file, so it
+    /// can remove them when the file no longer lists them. Those markers live
+    /// in bits the data plane must mask off or ignore; if it read them as part
+    /// of the value, every rule installed from a config file would misbehave.
+    fn entries_marked_as_coming_from_the_config_file_behave_normally(h: Harness) {
+        // A port rule whose value carries the marker alongside its action.
+        h.port_rule_raw(
+            PortKey::new(IPPROTO_UDP, 11211, PORT_DIR_DST),
+            PORT_ACTION_DROP | PORT_FLAG_CONFIG,
+        );
+        h.port_rule_raw(
+            PortKey::new(IPPROTO_UDP, 19, PORT_DIR_SRC),
+            PORT_ACTION_DROP | PORT_FLAG_CONFIG,
+        );
+        assert_eq!(h.verdict(&udp_v4(ATTACKER, SERVER, 40000, 11211, 20)), XDP_DROP);
+        assert_eq!(h.verdict(&udp_v4(ATTACKER, SERVER, 19, 40000, 20)), XDP_DROP);
+
+        // A blocklist entry with the marker in its flags, and permanent.
+        h.block_v4_entry(ATTACKER, 32, BlockEntry {
+            expires_ns: 0,
+            added_ns: 0,
+            flags: BLOCK_FLAG_CONFIG,
+            _pad: 0,
+        });
+        assert_eq!(h.verdict(&tcp_v4(ATTACKER, SERVER, 40000, 443, TCP_SYN)), XDP_DROP);
+        assert_eq!(h.counter(R_BLOCKLIST).packets, 1);
+
+        // An allowlist entry whose value is the config marker rather than 1.
+        // The data plane treats any non-zero value as "exempt".
+        h.allow_v4_value(CUSTOMER, 32, ALLOW_CONFIG);
+        h.tweak_config(|cfg| {
+            cfg.per_ip_pps = 1;
+            cfg.per_ip_burst = 1;
+        });
+        let packet = tcp_v4(CUSTOMER, SERVER, 40000, 443, TCP_ACK);
+        assert_eq!(
+            h.count_passes(&packet, 20), 20,
+            "a config-marked allowlist entry did not exempt its source"
         );
     }
 }
