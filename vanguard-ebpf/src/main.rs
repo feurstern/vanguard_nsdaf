@@ -267,8 +267,13 @@ fn parse_ipv6(ctx: &XdpContext, offset: usize) -> Result<Flow, ()> {
     // Extension headers are not walked. Chasing a chain of unknown length is
     // exactly the unbounded loop the verifier rejects, and a fixed-iteration
     // walk would still be a partial answer. Traffic that uses them keeps every
-    // address-level protection (blocklist, bogon check, rate limits) and simply
-    // has no ports to match on -- the safe direction to be wrong in.
+    // address-level protection (blocklist, allowlist, bogon check, per-source
+    // and interface-wide rate limits) but escapes everything that needs the L4
+    // header: port rules, the TCP flag checks and the SYN budget. IPv6
+    // fragments are never recognised as fragments either. That fails open --
+    // no legitimate packet is dropped over a header we did not parse -- but it
+    // is an evasion path, documented as a known limitation in
+    // deploy/PROXMOX.md.
     parse_l4(ctx, &mut flow, offset + Ipv6Hdr::LEN);
     Ok(flow)
 }
@@ -449,8 +454,13 @@ fn rate_limit(cfg: &Config, flow: &Flow, now: u64) -> u32 {
     if flow.family == FAMILY_V4 {
         let key = mask_addr4(flow.src4(), cfg.aggregate_prefix_v4);
         if let Some(ptr) = RATELIMIT4.get_ptr_mut(&key) {
-            // SAFETY: `get_ptr_mut` returns a pointer to this CPU's view of a
-            // live map value, valid for the duration of the program run.
+            // SAFETY: `get_ptr_mut` returns a pointer to a live map value,
+            // valid for the duration of the program run. It is *shared*: this
+            // is an LRU hash, not a per-CPU map, so packets from one source
+            // landing on several RX queues update the same buckets without
+            // atomics. The worst outcome is a lost update -- the limiter
+            // admits slightly more than configured -- never a wrong verdict
+            // for an unrelated source or a memory-safety problem.
             return apply_source_budgets(unsafe { &mut *ptr }, cfg, flow, now);
         }
         let mut fresh = fresh_state(cfg, now);
@@ -575,28 +585,57 @@ fn blocklisted(flow: &Flow, now: u64) -> bool {
     }
 }
 
-/// Looks up the destination port rule.
-///
-/// Only the destination port is consulted: a flood's source port is whatever
-/// the attacker felt like, but the destination port is the service being
-/// attacked and the thing an operator actually wants to reason about.
+/// The action stored for one port-rule key, flags masked off, or `0` for none.
 #[inline(always)]
-fn port_rule(flow: &Flow) -> u32 {
+fn port_action_for(key: &PortKey) -> u32 {
+    // SAFETY: the value is a plain u32 and the map is only written from user
+    // space; no aliasing concern.
+    match unsafe { PORTRULES.get(key) } {
+        Some(value) => port_action(*value),
+        None => 0,
+    }
+}
+
+/// What the port rules say about this packet: [`R_PORT_RULE`] or
+/// [`R_SRC_PORT_RULE`] to drop it, [`R_PASS_PORT_RULE`] to exempt it from the
+/// per-source limiters, or [`R_PASS`] when no rule applies.
+///
+/// Two lookups, in a deliberate order:
+///
+/// * The **destination** port is the service being attacked, or a reflector
+///   service an attacker wants to use this host as.
+/// * The **source** port catches reflection/amplification floods, which
+///   arrive *from* the reflector's port (11211, 19, 1900...) towards whatever
+///   destination port the attacker chose. A destination rule can never see
+///   them.
+///
+/// Either kind of drop beats a destination `pass`, so exempting a port from
+/// the rate limiters cannot reopen a reflection vector on it. A source-port
+/// `pass` is ignored outright: the sender picks its own source port, so
+/// honouring one would let any attacker exempt itself. The control plane
+/// refuses to create one; this is the second line.
+#[inline(always)]
+fn port_verdict(flow: &Flow) -> u32 {
+    // Later fragments carry no L4 header, so their ports are not real.
     if flow.later_fragment {
-        return 0;
+        return R_PASS;
     }
-    match flow.proto {
-        IPPROTO_TCP | IPPROTO_UDP => {
-            let key = PortKey::new(flow.proto, flow.dst_port);
-            // SAFETY: the value is a plain u32 and the map is only written from
-            // user space; no aliasing concern.
-            match unsafe { PORTRULES.get(&key) } {
-                Some(action) => *action,
-                None => 0,
-            }
-        }
-        _ => 0,
+    if flow.proto != IPPROTO_TCP && flow.proto != IPPROTO_UDP {
+        return R_PASS;
     }
+
+    let dst = port_action_for(&PortKey::new(flow.proto, flow.dst_port, PORT_DIR_DST));
+    if dst == PORT_ACTION_DROP {
+        return R_PORT_RULE;
+    }
+    if port_action_for(&PortKey::new(flow.proto, flow.src_port, PORT_DIR_SRC)) == PORT_ACTION_DROP
+    {
+        return R_SRC_PORT_RULE;
+    }
+    if dst == PORT_ACTION_PASS {
+        return R_PASS_PORT_RULE;
+    }
+    R_PASS
 }
 
 // ----------------------------------------------------------- policy pipeline
@@ -648,12 +687,13 @@ fn classify(cfg: &Config, flow: &Flow, now: u64) -> u32 {
         return R_BAD_TCP_FLAGS;
     }
 
-    match port_rule(flow) {
-        PORT_ACTION_DROP => return R_PORT_RULE,
+    match port_verdict(flow) {
+        R_PORT_RULE => return R_PORT_RULE,
+        R_SRC_PORT_RULE => return R_SRC_PORT_RULE,
         // An explicit pass skips the per-source limiters but still pays into
         // the interface-wide budget below, so it cannot become an unbounded
         // hole.
-        PORT_ACTION_PASS => {
+        R_PASS_PORT_RULE => {
             let global = global_limit(cfg, now);
             if global != R_PASS {
                 return global;

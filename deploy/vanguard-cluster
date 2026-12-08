@@ -1,0 +1,203 @@
+#!/usr/bin/env bash
+#
+# vanguard-cluster -- run one vanguard command on every node of a Proxmox cluster.
+#
+#   vanguard-cluster status
+#   vanguard-cluster block 203.0.113.7 --ttl 30m
+#   vanguard-cluster --nodes pve5,pve6,pve7 monitor off
+#   vanguard-cluster --sh 'cp /etc/pve/priv/vanguard/policy.toml /etc/vanguard/bond0.toml'
+#
+# During an incident the thing you need is the same block on all seven nodes
+# before the attacker finishes rotating sources, and a loop over ssh typed by
+# hand gets one node wrong. This runs them in parallel over the root SSH access
+# a PVE cluster already has, keeps each node's output in one piece, and exits
+# non-zero naming the nodes that failed.
+#
+# Node list: the nodelist in /etc/pve/corosync.conf, which gives both the node
+# name and the address corosync itself uses, falling back to the names under
+# /etc/pve/nodes. The local node runs without ssh.
+#
+# Options (before the command):
+#   --nodes a,b,c   only these nodes
+#   --sh 'CMD'      run an arbitrary shell command instead of a vanguard one
+#   --sequential    one node at a time, output as it happens
+#   --dry-run       print what would run, run nothing
+#
+# Environment:
+#   VANGUARD_SSH_OPTS   extra ssh options (e.g. '-o ProxyJump=bastion')
+#   VANGUARD_REMOTE     remote wrapper path (default: vanguard)
+set -uo pipefail
+
+CORO=/etc/pve/corosync.conf
+NODES_DIR=/etc/pve/nodes
+REMOTE=${VANGUARD_REMOTE:-vanguard}
+
+only=""
+use_sh=0
+sequential=0
+dry_run=0
+
+c_bold=$'\033[1m'; c_red=$'\033[31m'; c_dim=$'\033[2m'; c_off=$'\033[0m'
+[[ -t 1 ]] || { c_bold=""; c_red=""; c_dim=""; c_off=""; }
+
+die() { printf '%svanguard-cluster:%s %s\n' "$c_red" "$c_off" "$*" >&2; exit 2; }
+usage() { sed -n '3,30p' "$0" | sed 's/^# \?//'; exit "${1:-0}"; }
+
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        --nodes)      only=${2:?--nodes needs a list}; shift 2 ;;
+        --sh)         use_sh=1; shift ;;
+        --sequential) sequential=1; shift ;;
+        --dry-run)    dry_run=1; shift ;;
+        -h|--help)    usage 0 ;;
+        --)           shift; break ;;
+        -*)           die "unknown option $1 (try --help)" ;;
+        *)            break ;;
+    esac
+done
+[[ $# -gt 0 ]] || usage 1
+
+# Commands that never end, or that stream, have no meaning fanned out across
+# seven nodes: the output interleaves into nonsense and the tool never returns.
+# Refused rather than silently misbehaving.
+if [[ $use_sh -eq 0 ]]; then
+    for arg in "$@"; do
+        case $arg in
+            events|--watch|-w)
+                die "\`$arg\` streams and cannot be run across the cluster.
+    Run it on one node:  ssh root@<node> $REMOTE $*" ;;
+        esac
+    done
+fi
+
+# ------------------------------------------------------------------ node list
+
+# Two fields per node, name and the address corosync reaches it on. Parsed from
+# the nodelist block only, so a `name:` appearing elsewhere in the file (in
+# totem, or a quorum device) cannot be mistaken for a node.
+read_corosync() {
+    awk '
+        /^[[:space:]]*nodelist[[:space:]]*{/ { in_list = 1; next }
+        in_list && /^[[:space:]]*node[[:space:]]*{/ { in_node = 1; name = ""; addr = ""; next }
+        in_node && /^[[:space:]]*name[[:space:]]*:/      { name = $2 }
+        in_node && /^[[:space:]]*ring0_addr[[:space:]]*:/ { addr = $2 }
+        in_node && /}/ {
+            in_node = 0
+            if (name != "") print name, (addr == "" ? name : addr)
+            # `next` is load-bearing: without it this same closing brace falls
+            # through to the rule below and ends the nodelist after one node.
+            next
+        }
+        in_list && /}/ { in_list = 0 }
+    ' "$CORO"
+}
+
+nodes=()
+if [[ -r $CORO ]]; then
+    while read -r name addr; do
+        [[ -n $name ]] && nodes+=("$name $addr")
+    done < <(read_corosync)
+fi
+# A single node is not clustered, so corosync.conf may not exist at all.
+if [[ ${#nodes[@]} -eq 0 && -d $NODES_DIR ]]; then
+    for d in "$NODES_DIR"/*; do
+        [[ -d $d ]] || continue
+        name=${d##*/}
+        nodes+=("$name $name")
+    done
+fi
+[[ ${#nodes[@]} -gt 0 ]] || die "no nodes found in $CORO or $NODES_DIR -- is this a Proxmox node?"
+
+if [[ -n $only ]]; then
+    IFS=',' read -r -a wanted <<< "$only"
+    filtered=()
+    for want in "${wanted[@]}"; do
+        want=${want// /}
+        [[ -n $want ]] || continue
+        match=""
+        for entry in "${nodes[@]}"; do
+            [[ ${entry%% *} == "$want" ]] && { match=$entry; break; }
+        done
+        [[ -n $match ]] || die "no node named $want in the cluster"
+        filtered+=("$match")
+    done
+    nodes=("${filtered[@]}")
+fi
+
+# ------------------------------------------------------------------ the command
+
+# Built once, as a single string, because it crosses an ssh boundary and is
+# re-parsed by a shell there. printf %q quotes each argument so that an address
+# with a shell metacharacter in it -- or a --sh command with quotes of its own
+# -- arrives as written instead of being re-split remotely.
+if [[ $use_sh -eq 1 ]]; then
+    remote_cmd="$*"
+else
+    printf -v remote_cmd '%q ' "$REMOTE" "$@"
+fi
+
+self=$(hostname -s 2>/dev/null || hostname)
+
+ssh_opts=(-e none -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=accept-new)
+# shellcheck disable=SC2206  # deliberate word splitting: these are ssh flags
+[[ -n ${VANGUARD_SSH_OPTS:-} ]] && ssh_opts+=(${VANGUARD_SSH_OPTS})
+
+run_one() {
+    local name=$1 addr=$2
+    if [[ $name == "$self" ]]; then
+        bash -c "$remote_cmd"
+    else
+        # HostKeyAlias pins the key to the node *name* rather than to the ring
+        # address, which is what pvecm does: a node reachable on more than one
+        # address then still verifies against one known_hosts entry.
+        ssh "${ssh_opts[@]}" -o "HostKeyAlias=$name" "root@$addr" "$remote_cmd"
+    fi
+}
+
+if [[ $dry_run -eq 1 ]]; then
+    printf 'would run: %s\n' "$remote_cmd"
+    for entry in "${nodes[@]}"; do
+        printf '  %-10s %s\n' "${entry%% *}" "$([[ ${entry%% *} == "$self" ]] && echo '(local)' || echo "root@${entry##* }")"
+    done
+    exit 0
+fi
+
+# ---------------------------------------------------------------------- run
+
+failed=()
+
+if [[ $sequential -eq 1 ]]; then
+    for entry in "${nodes[@]}"; do
+        name=${entry%% *}; addr=${entry##* }
+        printf '%s=== %s ===%s\n' "$c_bold" "$name" "$c_off"
+        run_one "$name" "$addr" || failed+=("$name")
+    done
+else
+    # Each node writes to its own file and the files are printed in order after
+    # the fact. Letting seven ssh sessions write to one terminal at once
+    # interleaves them line by line, which is unreadable exactly when it
+    # matters most.
+    tmp=$(mktemp -d) || die "cannot create a temporary directory"
+    trap 'rm -rf "$tmp"' EXIT
+
+    pids=()
+    for i in "${!nodes[@]}"; do
+        entry=${nodes[$i]}
+        run_one "${entry%% *}" "${entry##* }" >"$tmp/$i.out" 2>&1 &
+        pids+=($!)
+    done
+    for i in "${!pids[@]}"; do
+        wait "${pids[$i]}" || failed+=("${nodes[$i]%% *}")
+    done
+    for i in "${!nodes[@]}"; do
+        printf '%s=== %s ===%s\n' "$c_bold" "${nodes[$i]%% *}" "$c_off"
+        cat "$tmp/$i.out"
+    done
+fi
+
+if [[ ${#failed[@]} -gt 0 ]]; then
+    printf '\n%sfailed on %d of %d nodes: %s%s\n' \
+        "$c_red" "${#failed[@]}" "${#nodes[@]}" "${failed[*]}" "$c_off" >&2
+    exit 1
+fi
+printf '\n%sok on all %d nodes%s\n' "$c_dim" "${#nodes[@]}" "$c_off"

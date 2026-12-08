@@ -1,0 +1,109 @@
+#!/bin/sh
+#
+# vanguard -- `vanguard-firewall` with --pin-dir filled in.
+#
+# Every CLI command has to name the pin directory of the instance it is talking
+# to, and under systemd that directory is derived from the interface name:
+#
+#   vanguard-firewall --pin-dir /sys/fs/bpf/vanguard-eno1 status
+#
+# On a node with one instance that prefix is pure ceremony, and it is ceremony
+# an operator has to get exactly right at three in the morning while deciding
+# what to block. This wrapper finds the instance and supplies it:
+#
+#   vanguard status
+#   vanguard block 203.0.113.7 --ttl 30m
+#   vanguard -i bond0 status          # when a node has more than one
+#   vanguard instances                # what is loaded on this node
+#
+# Everything after the options is passed through untouched, so anything
+# `vanguard-firewall --help` documents works here.
+#
+# POSIX sh on purpose: this has to run on a rescue shell.
+set -eu
+
+BIN=${VANGUARD_BIN:-/usr/local/bin/vanguard-firewall}
+BPFFS=${VANGUARD_BPFFS:-/sys/fs/bpf}
+IFACE=${VANGUARD_IFACE:-}
+
+usage() {
+    sed -n '3,21p' "$0" | sed 's/^# \{0,1\}//'
+    exit "${1:-0}"
+}
+
+die() { printf 'vanguard: %s\n' "$*" >&2; exit 1; }
+
+# Pin directories that belong to a running instance.
+#
+# `vanguard-test-*` is skipped: the integration tests pin there, and on a host
+# where a test was killed mid-run one of those can be left behind. Picking it
+# up would point every command at maps no program is attached to -- which looks
+# exactly like a firewall that has stopped working.
+instances() {
+    for dir in "$BPFFS"/vanguard-*; do
+        [ -d "$dir" ] || continue
+        name=${dir##*/vanguard-}
+        case $name in
+            test-*) continue ;;
+        esac
+        # A directory with no CONFIG map is not an instance: either a partial
+        # unload, or something else's directory that happens to be named alike.
+        [ -e "$dir/CONFIG" ] || continue
+        printf '%s\n' "$name"
+    done
+}
+
+while [ $# -gt 0 ]; do
+    case $1 in
+        -i|--iface) IFACE=${2:-}; [ -n "$IFACE" ] || die "-i needs an interface name"; shift 2 ;;
+        -h|--help)  usage 0 ;;
+        instances)
+            found=$(instances) || true
+            [ -n "$found" ] || die "no vanguard instance is loaded on $(hostname -s 2>/dev/null || echo this node)"
+            for name in $found; do
+                state=$(systemctl is-active "vanguard@$name.service" 2>/dev/null || true)
+                printf '%-16s %s %s\n' "$name" "${state:-unknown}" "$BPFFS/vanguard-$name"
+            done
+            exit 0 ;;
+        --) shift; break ;;
+        *) break ;;
+    esac
+done
+
+[ $# -gt 0 ] || usage 1
+
+if [ -z "$IFACE" ]; then
+    found=$(instances) || true
+    count=$(printf '%s' "$found" | grep -c . || true)
+    case $count in
+        0) die "no vanguard instance is loaded. Is vanguard@<iface>.service running?
+    systemctl list-units 'vanguard@*'" ;;
+        1) IFACE=$found ;;
+        *) die "this node has several instances; pick one with -i:
+$(printf '    %s\n' $found)" ;;
+    esac
+fi
+
+PIN_DIR="$BPFFS/vanguard-$IFACE"
+[ -d "$PIN_DIR" ] || die "no instance for $IFACE ($PIN_DIR does not exist)"
+
+# A pinned map outlives the process that made it, so every command below works
+# perfectly against an instance whose daemon has died -- and reports numbers
+# that stopped moving some time ago, from a program no longer attached to
+# anything. Worth one line of warning before an operator reads a stale status
+# as good news.
+if command -v systemctl >/dev/null 2>&1; then
+    if ! systemctl is-active --quiet "vanguard@$IFACE.service" 2>/dev/null; then
+        printf 'vanguard: warning: vanguard@%s.service is not running.\n' "$IFACE" >&2
+        printf '          The maps below are still pinned, but %s may be unfiltered.\n' "$IFACE" >&2
+    fi
+fi
+
+# Not root: re-run under sudo. /sys/fs/bpf is 0700 root:root, so without this
+# every command fails with a permission error that says nothing useful.
+if [ "$(id -u)" -ne 0 ]; then
+    command -v sudo >/dev/null 2>&1 || die "must run as root ($PIN_DIR is root-only) and sudo is not installed"
+    exec sudo -- "$BIN" --pin-dir "$PIN_DIR" "$@"
+fi
+
+exec "$BIN" --pin-dir "$PIN_DIR" "$@"

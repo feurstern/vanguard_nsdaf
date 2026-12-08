@@ -2,8 +2,9 @@
 name = "vanguard"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
-description = "Edge-level DDoS mitigation for Linux, in Rust on XDP - NSDAP"
+description = "Edge-level DDoS mitigation for Linux, in Rust on XDP - NSDAF"
 
 # The library exists so the integration tests can reach the embedded bytecode
 # and the policy helpers. The binary is a thin shell over it.

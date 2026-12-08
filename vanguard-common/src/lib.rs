@@ -10,13 +10,18 @@
 
 pub mod packet;
 
-/// Bumped whenever the layout of anything in this file changes.
+/// Bumped whenever the layout *or the meaning* of anything in this file
+/// changes.
 ///
 /// The control plane writes it into slot 0 of the config map and refuses to
 /// adopt a pinned map set that reports a different value, so a stale
 /// `/sys/fs/bpf/vanguard` left behind by an older build is caught immediately
 /// instead of being reinterpreted as garbage thresholds.
-pub const ABI_VERSION: u32 = 1;
+///
+/// v2: source-port rules (`PortKey::dir`), the `drop:src-port` reason (which
+/// grows the stats map), config-origin markers on block, allow and port
+/// entries, and `Config::global_divisor`.
+pub const ABI_VERSION: u32 = 2;
 
 // ---------------------------------------------------------------- map sizing
 
@@ -66,9 +71,10 @@ pub const R_BOGON_SRC: u32 = 10;
 pub const R_FRAGMENT: u32 = 11;
 pub const R_MALFORMED: u32 = 12;
 pub const R_PORT_RULE: u32 = 13;
+pub const R_SRC_PORT_RULE: u32 = 14;
 
 /// Number of slots in the stats map.
-pub const REASON_COUNT: u32 = 14;
+pub const REASON_COUNT: u32 = 15;
 
 /// The first reason that means "this packet does not belong on the wire".
 pub const FIRST_DROP_REASON: u32 = R_BLOCKLIST;
@@ -94,6 +100,7 @@ pub const fn reason_name(reason: u32) -> &'static str {
         R_FRAGMENT => "drop:fragment",
         R_MALFORMED => "drop:malformed",
         R_PORT_RULE => "drop:port-rule",
+        R_SRC_PORT_RULE => "drop:src-port",
         _ => "unknown",
     }
 }
@@ -114,6 +121,7 @@ pub const fn reason_explanation(reason: u32) -> &'static str {
         R_FRAGMENT => "IP fragment, and fragments are configured to drop",
         R_MALFORMED => "header lengths contradict the packet",
         R_PORT_RULE => "destination port matched a drop rule",
+        R_SRC_PORT_RULE => "source port matched a drop rule (reflection/amplification)",
         _ => "",
     }
 }
@@ -178,9 +186,16 @@ pub struct Config {
     /// exists to throttle it.
     pub event_sample_shift: u32,
 
+    /// How many per-CPU buckets the interface-wide budget was split across:
+    /// the number of CPUs that actually receive packets for the interface
+    /// (its RX queues, capped at the online CPU count), not every CPU the
+    /// kernel *could* bring online. Written by the daemon at start so that a
+    /// later `set global-pps` divides by the same number. The data plane never
+    /// reads it.
+    pub global_divisor: u32,
+
     /// Keeps the struct at a round 80 bytes and leaves room for one more knob
     /// without an [`ABI_VERSION`] bump forcing a re-pin.
-    pub _reserved0: u32,
     pub _reserved1: u32,
 }
 
@@ -205,7 +220,7 @@ impl Default for Config {
             drop_bogon_sources: 1,
             drop_malformed: 1,
             event_sample_shift: 0,
-            _reserved0: 0,
+            global_divisor: 1,
             _reserved1: 0,
         }
     }
@@ -228,9 +243,25 @@ pub struct BlockEntry {
     pub expires_ns: u64,
     /// When the entry was added, same clock. Purely informational.
     pub added_ns: u64,
+    /// [`BLOCK_FLAG_CONFIG`] or zero. Never read by the data plane.
     pub flags: u32,
     pub _pad: u32,
 }
+
+/// The entry was put there by the config file rather than by `block`.
+///
+/// This is what lets a restart *remove* a prefix that was deleted from the
+/// file: without knowing where an entry came from, the loader could only ever
+/// add, and the live blocklist would become the union of every config file
+/// the host has ever run.
+pub const BLOCK_FLAG_CONFIG: u32 = 1;
+
+// ------------------------------------------------------------------- allowlist
+
+/// Allowlist values. The data plane only tests for presence; the value records
+/// where the entry came from, for the same reason as [`BLOCK_FLAG_CONFIG`].
+pub const ALLOW_LIVE: u8 = 1;
+pub const ALLOW_CONFIG: u8 = 2;
 
 // ------------------------------------------------------------------ rate state
 
@@ -254,30 +285,53 @@ pub struct RateState {
 
 // ----------------------------------------------------------------- port rules
 
-/// Key of the port policy map. Padded to four bytes so the layout is identical
+/// Key of the port policy map. Exactly four bytes so the layout is identical
 /// on both sides with no compiler discretion involved.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct PortKey {
     pub port: u16,
     pub proto: u8,
-    pub _pad: u8,
+    /// [`PORT_DIR_DST`] or [`PORT_DIR_SRC`]: which port of the packet `port`
+    /// is matched against.
+    pub dir: u8,
 }
 
 impl PortKey {
-    pub const fn new(proto: u8, port: u16) -> Self {
-        Self {
-            port,
-            proto,
-            _pad: 0,
-        }
+    pub const fn new(proto: u8, port: u16, dir: u8) -> Self {
+        Self { port, proto, dir }
     }
 }
+
+/// Match the destination port: the service being attacked, or a reflector
+/// service an attacker wants to use *you* as.
+pub const PORT_DIR_DST: u8 = 0;
+/// Match the source port: the reflector service a reflection/amplification
+/// flood is bouncing off. Those floods arrive *from* port 11211, 19, 1900...
+/// towards whatever destination port the attacker picked, so only a
+/// source-port rule can see them.
+///
+/// Source-port rules are drop-only. The source port is chosen by whoever
+/// sends the packet, so a source-port `pass` would let any attacker exempt
+/// themselves from the per-source limiters; the control plane refuses to
+/// create one and the data plane ignores one if it exists anyway.
+pub const PORT_DIR_SRC: u8 = 1;
 
 pub const PORT_ACTION_DROP: u32 = 1;
 /// Skip the per-source rate limiters. The interface-wide backstop still
 /// applies, so this cannot be used to open an unbounded hole.
 pub const PORT_ACTION_PASS: u32 = 2;
+/// The bits of a port-rule value that carry the action. The rest are flags.
+pub const PORT_ACTION_MASK: u32 = 0xff;
+/// The rule was installed by the config file rather than by `port`. See
+/// [`BLOCK_FLAG_CONFIG`] for why that matters.
+pub const PORT_FLAG_CONFIG: u32 = 0x100;
+
+/// The action a stored port-rule value asks for, flags removed.
+#[inline(always)]
+pub const fn port_action(value: u32) -> u32 {
+    value & PORT_ACTION_MASK
+}
 
 // ---------------------------------------------------------------------- events
 
@@ -375,9 +429,49 @@ mod tests {
             R_FRAGMENT,
             R_MALFORMED,
             R_PORT_RULE,
+            R_SRC_PORT_RULE,
         ] {
             assert!(reason_is_drop(r), "{} classified as a pass", reason_name(r));
         }
+    }
+
+    /// The stats map is sized by `REASON_COUNT`, so a reason outside it would
+    /// be counted nowhere -- and a slot past the last reason would be dead
+    /// weight that still has to be summed on every read.
+    #[test]
+    fn the_last_reason_is_the_last_stats_slot() {
+        assert_eq!(R_SRC_PORT_RULE, REASON_COUNT - 1);
+    }
+
+    /// `PortKey` is a map key: its size is part of the on-disk ABI, and the
+    /// direction byte must sit where the padding byte used to be so that the
+    /// key stays exactly four bytes with no compiler-chosen padding.
+    #[test]
+    fn a_port_key_is_four_bytes_with_the_direction_last() {
+        assert_eq!(size_of::<PortKey>(), 4);
+        let key = PortKey::new(17, 0x1234, PORT_DIR_SRC);
+        // SAFETY: reading a 4-byte `repr(C)` integer-only struct as bytes.
+        let bytes: [u8; 4] = unsafe { core::mem::transmute(key) };
+        assert_eq!(bytes[2], 17, "proto is not the third byte");
+        assert_eq!(bytes[3], PORT_DIR_SRC, "dir is not the fourth byte");
+    }
+
+    /// The data plane compares the masked action against the action
+    /// constants, so the config-origin flag must live entirely outside the
+    /// mask or a config-file rule would silently stop matching.
+    #[test]
+    fn the_config_flag_never_changes_the_action() {
+        for action in [PORT_ACTION_DROP, PORT_ACTION_PASS] {
+            assert_eq!(port_action(action | PORT_FLAG_CONFIG), action);
+            assert_eq!(port_action(action), action);
+        }
+        assert_eq!(PORT_FLAG_CONFIG & PORT_ACTION_MASK, 0);
+    }
+
+    #[test]
+    fn origin_markers_are_distinct() {
+        assert_ne!(ALLOW_LIVE, ALLOW_CONFIG);
+        assert_ne!(BLOCK_FLAG_CONFIG, 0);
     }
 
     #[test]
@@ -397,6 +491,7 @@ mod tests {
         assert_eq!(cfg.monitor_only, 0);
         assert_eq!(cfg.aggregate_prefix_v4, 32);
         assert_eq!(cfg.aggregate_prefix_v6, 128);
+        // A zero divisor would be a division by zero waiting in `set`.
+        assert_eq!(cfg.global_divisor, 1);
     }
-
 }

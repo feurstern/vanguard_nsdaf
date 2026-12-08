@@ -67,16 +67,32 @@ syn_burst = 4000
 icmp_pps = 100
 icmp_burst = 200
 
-# The interface-wide backstop, as an aggregate across all CPUs. Vanguard divides
-# this by the CPU count before writing it to the map, because the bucket lives
-# in a per-CPU array.
+# The interface-wide backstop, as an aggregate across the CPUs that service
+# this interface's receive queues.
 #
 # This is the limit that actually contains a volumetric flood. When every packet
 # comes from a different forged source -- which is what a real attack looks like
 # -- per-source state buys nothing, because no source ever repeats. Set this
 # somewhere above your real peak and below what your uplink can deliver.
+#
+# How it is enforced, which matters for choosing the number: the bucket lives in
+# a per-CPU array, so Vanguard divides this figure by the RX queue count and
+# gives each CPU an equal share. There is no shared counter -- one would need an
+# atomic on every packet, which is the cost this whole program exists to avoid.
+# The consequence is that the limit is only reached evenly when traffic is spread
+# evenly. A NIC steers one flow to one queue, so a *single* flow is capped at its
+# CPU's share, not at the total. A spoofed-source flood, which is what this
+# number is for, hashes across every queue and does meet the aggregate.
+#
+# `vanguard-firewall status` prints both the aggregate and the per-CPU share.
 global_pps = 4000000
 global_burst = 8000000
+
+# How many CPUs to divide the two figures above by. 0 reads the interface's RX
+# queue count from sysfs, which is what you want. Set it explicitly only if that
+# count is wrong for your setup, or if you want the limits to stay put across a
+# NIC or `ethtool -L` change.
+global_cpus = 0
 
 
 [policy]
@@ -122,9 +138,20 @@ event_sample_shift = 0
 # Put your management network, monitoring, and backups here before you arm
 # anything. During an attack this is what keeps you able to log in and see what
 # is happening.
+# Be specific. A broad RFC1918 prefix here is not a safe default: these
+# addresses are not routable on the internet, but nothing stops an attacker
+# putting one in a packet's *source* field, and an allowlist entry is checked
+# before every other rule. On an internet-facing interface,
+# `allowlist = ["10.0.0.0/8"]` is an instruction to exempt from every check any
+# packet that claims to be from 10/8 -- which is a one-line bypass of this
+# firewall. List the individual hosts instead.
+#
+# (`drop_bogon_sources` below does not help here: it deliberately leaves RFC1918
+# alone, because on a colocation network that traffic is routine.)
 allowlist = [
-  # "10.0.0.0/8",
-  # "192.168.0.0/16",
+  # "192.0.2.10/32",      # the jump host
+  # "192.0.2.11/32",      # monitoring
+  # "192.0.2.12/32",      # the backup server
 ]
 
 # Permanently blocked prefixes. Temporary blocks belong on the command line:
@@ -143,15 +170,25 @@ blocklist = [
 #                  budget still applies, so this cannot become an unbounded
 #                  hole. Use it for a port you know bursts legitimately.
 #
-# Only the destination port is matched. A flood's source port is whatever the
-# attacker felt like; the destination port is the service being attacked.
+# direction = "dst"  (the default) matches the destination port: the service
+#                    being attacked.
+# direction = "src"  matches the source port: where the packet came *from*.
+#                    Source rules can only drop. The sender picks its own source
+#                    port, so a source `pass` would be an exemption any attacker
+#                    could claim by picking that port; Vanguard refuses to start
+#                    with one, and the data plane ignores it even if one reaches
+#                    the map.
+#
+# The two are separate rules and neither implies the other.
+# ---------------------------------------------------------------------------
+
+# --- Destination rules: services you do not run, shut at the edge -----------
 #
 # The list below is the set of UDP reflectors used in essentially every
 # amplification attack. If you do not run these services -- and a hosting
 # provider generally does not, on its own infrastructure -- shutting them at the
-# edge removes you as a reflector and as a target in one move. Uncomment what
-# applies to you.
-# ---------------------------------------------------------------------------
+# edge removes you as a reflector in one move: nobody can bounce an attack off
+# you. Uncomment what applies to you.
 
 # [[port_rules]]
 # proto = "udp"
@@ -194,3 +231,82 @@ blocklist = [
 # port = 1194
 # action = "pass"
 # note = "OpenVPN -- bursts legitimately, exempt from per-source limits"
+
+
+# --- Source rules: reflected floods aimed at you ---------------------------
+#
+# The rules above stop you being *used* as a reflector. These stop you being the
+# *target* of one. A reflected flood is made of replies from real services, so
+# the packets arrive FROM the reflector's port (11211, 19, 1900...) TO an
+# arbitrary port on your machine. There is no destination port to name, which is
+# why these have to match on the source side.
+#
+# Safe for almost any host: these are services you do not initiate connections
+# to, so an inbound packet claiming to come from one is not an answer to
+# anything you asked for.
+
+# [[port_rules]]
+# proto = "udp"
+# port = 11211
+# direction = "src"
+# action = "drop"
+# note = "replies from memcached reflectors"
+
+# [[port_rules]]
+# proto = "udp"
+# port = 19
+# direction = "src"
+# action = "drop"
+# note = "chargen"
+
+# [[port_rules]]
+# proto = "udp"
+# port = 17
+# direction = "src"
+# action = "drop"
+# note = "QOTD"
+
+# [[port_rules]]
+# proto = "udp"
+# port = 1900
+# direction = "src"
+# action = "drop"
+# note = "SSDP replies. Breaks UPnP discovery if any VM relies on it inbound."
+
+# [[port_rules]]
+# proto = "udp"
+# port = 3702
+# direction = "src"
+# action = "drop"
+# note = "WS-Discovery -- Windows network discovery, ~15x"
+
+# [[port_rules]]
+# proto = "udp"
+# port = 10001
+# direction = "src"
+# action = "drop"
+# note = "Ubiquiti device discovery"
+
+# Conditional: these can break real tenants. Check first.
+
+# [[port_rules]]
+# proto = "udp"
+# port = 389
+# direction = "src"
+# action = "drop"
+# note = "CLDAP. Breaks any VM that queries an external LDAP/AD server over UDP."
+
+# [[port_rules]]
+# proto = "udp"
+# port = 111
+# direction = "src"
+# action = "drop"
+# note = "portmap/rpcbind. Breaks NFS mounts of an external server."
+
+# NEVER put a source-drop rule on 53 (DNS), 123 (NTP) or 443 (QUIC).
+#
+# Those are the three most-used reflectors, and they are also three services
+# every machine on your network legitimately *asks* -- the answers come back
+# from exactly those source ports. A source-drop rule on 53 does not stop a DNS
+# amplification attack so much as stop DNS. Rate limits are the tool for those:
+# set per_ip_pps, and let the interface-wide budget absorb the volume.

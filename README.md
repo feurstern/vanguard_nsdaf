@@ -27,9 +27,9 @@ returns one verdict. In order, cheapest and most decisive first:
 | **Bogon sources** | `0.0.0.0/8`, loopback, multicast-as-source, reserved space. RFC1918 is deliberately *not* included — on a colocation network that traffic is routine. |
 | **Fragments** | Off by default. Fragmentation is legitimate; this is for use during a fragmentation attack. |
 | **TCP flag combinations** | NULL scan, XMAS scan, SYN+FIN, SYN+RST, FIN+RST. No conforming stack emits these, so there is no legitimate traffic to lose. |
-| **Port rules** | Per protocol and destination port. `drop` refuses outright; `pass` exempts from per-source limits. |
+| **Port rules** | Per protocol and port, matched on the destination port or the source port. `drop` refuses outright; `pass` exempts from per-source limits (destination only). A source rule is how reflected amplification traffic is caught: it arrives *from* the reflector's port to an arbitrary port on you. |
 | **Per-source token buckets** | Separate budgets for general packets, bare SYNs, and ICMP — one map lookup for all three. Optionally aggregated to a `/24` so a botnet inside one netblock shares a budget. |
-| **Interface-wide bucket** | The backstop, in a per-CPU map. This is the limiter that actually contains a spoofed-source flood, where per-IP state buys nothing because no source ever repeats. |
+| **Interface-wide bucket** | The backstop, in a per-CPU map. This is the limiter that actually contains a spoofed-source flood, where per-IP state buys nothing because no source ever repeats. The configured aggregate is divided by the number of CPUs servicing the interface's RX queues, so one flow — which the NIC steers to one queue — is capped at one CPU's share. |
 
 Everything else — ARP, LLDP, any non-IP frame — passes untouched. Dropping ARP
 would take the host off the network within one neighbour-cache lifetime, and the
@@ -53,6 +53,14 @@ arms it.
 unlimited. The right thresholds depend entirely on what your traffic looks like,
 and a guessed limit that is too low is indistinguishable from an outage. Get
 them from monitor mode and a day of data.
+
+**It fails open, including when it crashes.** On kernels 5.9 and later the
+program is attached with a `bpf_link` owned by the running process. If that
+process is killed, panics, or is OOM-killed, the kernel drops the link and the
+interface stops being filtered. That is the right failure direction for a
+mitigation tool — a dead firewall should not take the network with it — but it
+means "the daemon is running" is the thing to alert on, not "the daemon is
+dropping packets".
 
 ---
 
@@ -126,9 +134,14 @@ sudo vanguard-firewall run --iface eth0 --mode driver --config vanguard.toml
 # Rules change on the next packet -- from any other shell, no reload
 sudo vanguard-firewall block 203.0.113.7
 sudo vanguard-firewall block 203.0.113.0/24 --ttl 30m
-sudo vanguard-firewall allow 10.0.0.0/8
-sudo vanguard-firewall port udp 11211 drop
+sudo vanguard-firewall allow 192.0.2.10        # a host, never a whole RFC1918 prefix
+sudo vanguard-firewall port udp 11211 drop         # do not serve memcached
+sudo vanguard-firewall port udp 11211 drop --src   # do not accept its reflections
 sudo vanguard-firewall set per-ip-pps 30000
+
+# Re-apply a policy file to a running instance: limits rewritten, entries the
+# file no longer lists removed, program never detached.
+sudo vanguard-firewall apply --config vanguard.toml
 
 # Look at what is happening
 sudo vanguard-firewall status
@@ -154,6 +167,24 @@ The same pinning means **the blocklist survives a restart** of the control
 plane. Stopping `run` detaches the XDP program but leaves the maps in place, so
 an upgrade or a crash does not discard the rules currently holding off an attack.
 
+It does **not** survive a reboot: bpffs is RAM, and the maps go with it. That is
+what `run --state-file <path>` is for. The daemon writes the rules added from
+the command line to that file every 30 seconds and at shutdown, and reads it
+back only when it had to create the pin directory — so a reboot restores them
+and an ordinary restart, where the maps are still there, never resurrects
+anything an operator has since removed. The systemd unit passes
+`--state-file /var/lib/vanguard/<iface>.state`.
+
+### The config file owns the entries it installs
+
+Every allowlist, blocklist and port-rule entry written from the policy file is
+marked as coming from it. On the next start or `apply`, marked entries the file
+no longer lists are **removed** — so deleting a line and reloading really does
+delete the rule. Entries added from the command line carry no mark and are left
+alone; `list` shows which is which in its `source` column. This is the only way
+a policy file can be the source of truth without an operator's incident blocks
+being wiped every time it is applied.
+
 `disable` is the fast kill switch, and it is better than detaching: it is a
 single map write that makes the program a pass-through while leaving it attached
 and the rules intact. Detaching under attack means a window with no protection.
@@ -178,11 +209,11 @@ bytecode a NIC would run** — the real verifier, the real maps, the real bounds
 checks — with no interface, no traffic generator, and root only on the machine
 running `cargo test`.
 
-Forty such tests cover the blocklist and its prefix matching, allowlist
+Forty-six such tests cover the blocklist and its prefix matching, allowlist
 precedence, TTL expiry, every scan signature (and, more importantly, every
 *legitimate* flag combination that must survive), bogon detection, VLAN and QinQ,
-malformed headers, port rules, all four rate limiters, monitor mode, and the
-precedence order between them.
+malformed headers, destination and source port rules, all four rate limiters,
+monitor mode, config-origin markers, and the precedence order between them.
 
 Without root each one prints `SKIPPED` and returns. That is deliberate — it keeps
 `cargo test` useful while working on the control plane — but it means **CI must
@@ -199,10 +230,38 @@ sudo ./scripts/netns-test.sh
 
 Builds a network namespace joined to the host by a `veth` pair, attaches
 Vanguard to the host end in `skb` mode, and pushes real traffic through it with
-`ping`, `/dev/udp`, and `hping3` if present. Blocks an address and confirms the
-pings stop; unblocks it and confirms they resume; checks the allowlist overrides
-a covering block, that `disable` and `monitor` behave, and that the rate limiters
-actually throttle a flood.
+`ping`, `/dev/udp`, `python3` and `hping3` if present. Twenty-four checks: blocks
+an address and confirms the pings stop; unblocks it and confirms they resume;
+checks the allowlist overrides a covering block, that `disable` and `monitor`
+behave, that the rate limiters throttle a flood, that a source-port rule catches
+traffic *from* a reflector port without touching the same port used as a
+destination, that live rules come back after the pin directory is wiped (a
+reboot, simulated), and that re-applying a policy file removes what it dropped
+while leaving command-line rules alone.
+
+#### Running both without root on the host
+
+Neither suite needs root on your workstation if you have Docker: the container
+gets the privileges, the host does not. Programs are loaded into the host kernel
+for the duration of a test run and are never attached to a host interface.
+
+```
+# Build the image once, and build the binaries as yourself inside it.
+docker build -f deploy/Dockerfile.builder -t vanguard-builder .
+docker run --rm --user "$(id -u):$(id -g)" -e CARGO_HOME=/cargo \
+    -v "$PWD:/src" -v "$PWD/.cargo-home:/cargo" -w /src vanguard-builder \
+    cargo test --release --locked --no-run
+
+# Kernel tests, privileged, with a bpffs private to the container.
+docker run --rm --privileged -v "$PWD:/src" -w /src vanguard-builder \
+    sh -c 'mount -t bpf bpffs /sys/fs/bpf && ./target/release/deps/prog_test_run-*'
+```
+
+The run must print **zero `SKIPPED` lines**. One that skips everything passes
+while proving nothing. The netns script needs a few more tools in the image
+(`iproute2`, `iputils-ping`, `ethtool`, `hping3`, `python3-minimal`) and must
+run in the container's *own* network namespace — not `--network host`, which
+would put the veth pair and the XDP program on your real machine.
 
 Everything happens inside the sandbox. If the program misbehaves, the only
 connectivity that breaks is a virtual cable the script deletes on the way out.
@@ -274,7 +333,10 @@ The constraints are unusual and mostly invisible:
   are fine; a `while i < N` loop over an array is not.
 - **No unbounded loops.** The two VLAN tags are unrolled by hand and the IPv6
   address masking is unrolled across four words for this reason.
-- **512-byte stack.** Currently using 248.
+- **512-byte stack.** Currently using 408, measured as the largest frame
+  displacement in the linked object. That is 104 bytes of headroom: one more
+  large local, or one more struct copied onto the stack, and the program stops
+  loading. Prefer `&` over a copy, and keep per-packet scratch in maps.
 - **Every packet read goes through `ptr_at`.** The verifier will not accept a
   load it cannot tie back to a comparison of that exact shape against `data_end`.
 
@@ -303,10 +365,13 @@ sudo systemctl enable --now vanguard@$(systemd-escape eth0)
 
 Each instance gets its own config (`/etc/vanguard/eth0.toml`) and its own pin
 directory (`/sys/fs/bpf/vanguard-eth0`), so every CLI command against it needs
-the matching `--pin-dir`, before the subcommand:
+the matching `--pin-dir`, before the subcommand. The installed `vanguard`
+wrapper fills that in from whichever instance is loaded, which is what you want
+at three in the morning:
 
 ```
-vanguard-firewall --pin-dir /sys/fs/bpf/vanguard-eth0 status
+vanguard status                                          # the wrapper
+vanguard-firewall --pin-dir /sys/fs/bpf/vanguard-eth0 status   # the same thing
 ```
 
 `bpffs` must be mounted before any of this starts. Add to `/etc/fstab`:
@@ -315,11 +380,19 @@ vanguard-firewall --pin-dir /sys/fs/bpf/vanguard-eth0 status
 bpffs /sys/fs/bpf bpf defaults 0 0
 ```
 
-Two things the runbook explains at length and are worth stating here too: the
-unit ships in **monitor mode** and arming it is a deliberate, separate step; and
-a restart re-applies the config file over the live maps, so a live `set`,
-`monitor off` or `disable` is **reverted by the next restart** unless it is
-written back to the file.
+Three things the runbook explains at length and are worth stating here too: the
+unit ships in **monitor mode** and arming it is a deliberate, separate step; a
+restart or `systemctl reload` re-applies the config file over the live maps, so
+a live `set`, `monitor off` or `disable` is **reverted** unless it is written
+back to the file; and the same reload **removes** entries that an earlier
+version of the file had installed and this one no longer lists.
+
+### On Proxmox VE
+
+[`deploy/PROXMOX.md`](deploy/PROXMOX.md) is a deployment guide for a Proxmox
+cluster: which interface to attach to on a bridged or bonded node (never
+`vmbr0` itself), the corosync fencing risk, a staged monitor-mode pilot, and a
+node-at-a-time rollout with `vanguard-cluster`.
 
 ---
 

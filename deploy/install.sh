@@ -53,7 +53,7 @@ fi
 
 [[ $EUID -eq 0 ]] || die "must run as root"
 [[ -n $BIN_SRC && -f $BIN_SRC ]] || die "no binary found -- pass --binary <path>"
-for f in vanguard@.service vanguard-reclaim vanguard.instance.toml.in; do
+for f in vanguard@.service vanguard-reclaim vanguard.instance.toml.in vanguard vanguard-cluster; do
     [[ -f $here/$f ]] || die "$f not found next to this script"
 done
 
@@ -107,6 +107,14 @@ install -m 0755 -o root -g root "$here/vanguard-reclaim"  "$PREFIX/libexec/vangu
 install -m 0644 -o root -g root "$here/vanguard@.service" "$UNIT_DIR/vanguard@.service"
 ok "installed the reclaim helper and the unit template"
 
+# `vanguard` fills in --pin-dir from the instance that is actually loaded, so
+# an operator typing under pressure does not have to remember a path. The
+# cluster wrapper is only useful on a PVE node, but it costs nothing elsewhere
+# and refuses to run where there is no cluster.
+install -m 0755 -o root -g root "$here/vanguard"         "$PREFIX/bin/vanguard"
+install -m 0755 -o root -g root "$here/vanguard-cluster" "$PREFIX/bin/vanguard-cluster"
+ok "installed the vanguard and vanguard-cluster wrappers"
+
 # 0640: no secrets, but the allowlist is a map of which networks bypass your
 # mitigation -- useful to an attacker, useless to an unprivileged local user.
 if [[ -f $here/../vanguard.example.toml ]]; then
@@ -116,6 +124,8 @@ fi
 for doc in "$here/README.md" "$here/../README.md"; do
     [[ -f $doc ]] && { install -m 0644 "$doc" "$PREFIX/share/doc/vanguard/README.md"; break; }
 done
+[[ -f $here/PROXMOX.md ]] && \
+    install -m 0644 "$here/PROXMOX.md" "$PREFIX/share/doc/vanguard/PROXMOX.md"
 
 # --------------------------------------------------------- per-interface seed
 
@@ -156,10 +166,18 @@ Nothing has been enabled or started. Next:
        journalctl -u vanguard@$i -f
 
   4. Confirm it is seeing traffic ("No packets counted yet" means the attach
-     did not take):
-       vanguard-firewall --pin-dir /sys/fs/bpf/vanguard-$i status
+     did not take). The wrapper finds the pin directory on its own:
+       vanguard status
 
   5. Arm only after a day of real data -- see the runbook at
      $PREFIX/share/doc/vanguard/README.md
+$(
+[[ -f $PREFIX/share/doc/vanguard/PROXMOX.md ]] && cat <<PVE
 
+On Proxmox VE, read this first. It covers which interface to attach to on a
+bridged or bonded node, the corosync fencing risk, and a staged cluster
+rollout:
+  $PREFIX/share/doc/vanguard/PROXMOX.md
+PVE
+)
 EOF
